@@ -354,12 +354,18 @@ class Cache:
 
     def _delete_record(self, rkey, record):
         """Delete Redis key, index member, counters, and value file."""
-        self._redis.delete(rkey)
-        self._redis.zrem(self._index_key, rkey)
-        self._meta_incr('count', -1)
-        self._meta_incr('size', -record.size)
-        if record.filename is not None:
-            self._disk.remove(record.filename)
+        if not self._redis.delete(rkey):
+            return False
+
+        try:
+            self._redis.zrem(self._index_key, rkey)
+            self._meta_incr('count', -1)
+            if record.size:
+                self._meta_incr('size', -record.size)
+        finally:
+            if record.filename is not None:
+                self._disk.remove(record.filename)
+        return True
 
     def set(self, key, value, expire=None, read=False, tag=None):
         """Set `key` and `value` item in cache.
@@ -451,8 +457,7 @@ class Cache:
         if record is None:
             return False
         if expire is not None and expire <= 0:
-            self._delete_record(rkey, record)
-            return True
+            return self._delete_record(rkey, record)
 
         ttl = self._ttl_ms(expire)
         record = record._replace(expire_time=time.time() + ttl / 1000)
@@ -533,11 +538,33 @@ class Cache:
         """
         return self.incr(key, -delta, default)
 
+    def _fetch(self, record, read=False):
+        if record is not None:
+            try:
+                return self._disk.fetch(record.mode, record.filename, record.value, read)
+            except OSError:
+                # A reader may race with deletion of the value file.
+                pass
+        return ENOVAL
+
+    @staticmethod
+    def _result(value, record, default, expire_time, tag):
+        """Format optional metadata consistently for get and pop, including misses."""
+        if value is ENOVAL:
+            value, record = default, None
+        if not (expire_time or tag):
+            return value
+        expires = record.expire_time if record is not None else None
+        label = record.tag if record is not None else None
+        if expire_time and tag:
+            return value, expires, label
+        return value, expires if expire_time else label
+
     def get(self, key, default=None, read=False, expire_time=False, tag=False):
         """Retrieve value from cache. If `key` is missing, return `default`.
 
-        Reads are a single Redis GET. Expiry is enforced by the server-side
-        TTL; no TTL or access metadata is updated during reads.
+        Reads use a single Redis GET and never refresh TTLs. Enabling
+        statistics adds one hit or miss counter increment.
 
         :param key: key for item
         :param default: value to return if key is missing (default None)
@@ -549,43 +576,11 @@ class Cache:
         :return: value for item or default if key not found
 
         """
-        rkey = self._rkey(key)
-
-        if expire_time and tag:
-            default = (default, None, None)
-        elif expire_time or tag:
-            default = (default, None)
-
-        data = self._redis.get(rkey)
-
-        if data is None:
-            if self.statistics:
-                self._meta_incr('misses')
-            return default
-
-        record = self._unpack(data)
-
-        try:
-            value = self._disk.fetch(
-                record.mode, record.filename, record.value, read
-            )
-        except IOError:
-            # Value file was deleted before we could retrieve result.
-            if self.statistics:
-                self._meta_incr('misses')
-            return default
-
+        record = self._get_record(self._rkey(key))
+        value = self._fetch(record, read)
         if self.statistics:
-            self._meta_incr('hits')
-
-        if expire_time and tag:
-            return (value, record.expire_time, record.tag)
-        elif expire_time:
-            return (value, record.expire_time)
-        elif tag:
-            return (value, record.tag)
-        else:
-            return value
+            self._meta_incr('misses' if value is ENOVAL else 'hits')
+        return self._result(value, record, default, expire_time, tag)
 
     def __getitem__(self, key):
         """Return corresponding value for `key` from cache.
@@ -639,43 +634,11 @@ class Cache:
 
         """
         rkey = self._rkey(key)
-
-        if expire_time and tag:
-            default = default, None, None
-        elif expire_time or tag:
-            default = default, None
-
-        data = self._redis.get(rkey)
-
-        if data is None:
-            return default
-
-        record = self._unpack(data)
-
-        self._redis.delete(rkey)
-        self._redis.zrem(self._index_key, rkey)
-        self._meta_incr('count', -1)
-        self._meta_incr('size', -record.size)
-
-        try:
-            value = self._disk.fetch(
-                record.mode, record.filename, record.value, False
-            )
-        except IOError:
-            # Value file was deleted before we could retrieve result.
-            return default
-        finally:
-            if record.filename is not None:
-                self._disk.remove(record.filename)
-
-        if expire_time and tag:
-            return value, record.expire_time, record.tag
-        elif expire_time:
-            return value, record.expire_time
-        elif tag:
-            return value, record.tag
-        else:
-            return value
+        record = self._get_record(rkey)
+        value = self._fetch(record)
+        if record is not None and not self._delete_record(rkey, record):
+            value = ENOVAL
+        return self._result(value, record, default, expire_time, tag)
 
     def __delitem__(self, key):
         """Delete corresponding item for `key` from cache.
@@ -684,15 +647,8 @@ class Cache:
         :raises KeyError: if key is not found
 
         """
-        rkey = self._rkey(key)
-        data = self._redis.get(rkey)
-
-        if data is None:
+        if not self.delete(key):
             raise KeyError(key)
-
-        self._delete_record(rkey, self._unpack(data))
-
-        return True
 
     def delete(self, key):
         """Delete corresponding item for `key` from cache.
@@ -703,11 +659,9 @@ class Cache:
         :return: True if item was deleted
 
         """
-        # pylint: disable=unnecessary-dunder-call
-        try:
-            return self.__delitem__(key)
-        except KeyError:
-            return False
+        rkey = self._rkey(key)
+        record = self._get_record(rkey)
+        return record is not None and self._delete_record(rkey, record)
 
     def memoize(self, name=None, typed=False, expire=None, tag=None, ignore=()):
         """Memoizing cache decorator.
@@ -1034,7 +988,7 @@ class Cache:
 
     def __reversed__(self):
         """Reverse iterate keys in cache, in arbitrary order."""
-        return iter(list(self.iterkeys())[::-1])
+        return reversed(list(self.iterkeys()))
 
     def stats(self, enable=True, reset=False):
         """Return cache statistics hits and misses.
