@@ -1,5 +1,7 @@
 """File storage, integrity checks and cleanup."""
 
+import errno
+import os
 from pathlib import Path
 
 import msgpack
@@ -105,3 +107,34 @@ def test_exclusive_file_creation_preserves_an_existing_value(tmp_path):
     with pytest.raises(FileExistsError):
         disk.store(b'second', False)
     assert (tmp_path / 'fixed').read_bytes() == b'first'
+
+
+@pytest.mark.parametrize('code', [errno.ENOENT, errno.EINVAL, errno.EEXIST])
+def test_directory_creation_retries_pruned_shards(cache, code, monkeypatch):
+    original = os.makedirs
+    calls = []
+
+    def raced(path, *args, **kwargs):
+        calls.append(path)
+        if len(calls) == 1:
+            raise OSError(code, 'concurrently removed directory', path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'makedirs', raced)
+    data = b'v' * cache.disk_min_file_size
+    cache['file'] = data
+    assert cache['file'] == data
+    assert cache.check() == []
+
+
+def test_directory_permission_errors_are_not_retried(cache, monkeypatch):
+    calls = []
+
+    def denied(path, *args, **kwargs):
+        calls.append(path)
+        raise PermissionError(errno.EACCES, 'permission denied', path)
+
+    monkeypatch.setattr(os, 'makedirs', denied)
+    with pytest.raises(PermissionError):
+        cache['file'] = b'v' * cache.disk_min_file_size
+    assert len(calls) == 1

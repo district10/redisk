@@ -1,6 +1,7 @@
 """Inline and file-backed value storage, derived from python-diskcache."""
 
 import contextlib as cl
+import errno
 import functools as ft
 import json
 import os
@@ -136,9 +137,17 @@ class Disk:
                 os.makedirs(directory, exist_ok=True)
                 writer = open(full_path, 'xb')
                 break
-            except FileNotFoundError:
-                # A concurrent removal can prune the directory before open.
-                if attempt == 9:
+            except OSError as exc:
+                # A concurrent removal can prune a directory between mkdir
+                # and open. macOS may return EINVAL for that race. EEXIST
+                # from mkdir is also transient if the directory disappeared
+                # before makedirs could inspect it. Never retry a file clash.
+                transient = exc.errno in (errno.ENOENT, errno.EINVAL) or (
+                    exc.errno == errno.EEXIST
+                    and exc.filename == directory
+                    and not op.isfile(directory)
+                )
+                if not transient or attempt == 9:
                     raise
 
         # Only clean up after exclusive creation succeeded. A filename
