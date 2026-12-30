@@ -83,7 +83,9 @@ class Index:
                     pipe.get(rkey)
                     if with_ttl:
                         pipe.pttl(rkey)
-                replies = iter(pipe.execute())
+                # An audit needs the individual replies even if one entry
+                # is no longer a Redis string. All other jobs fail fast.
+                replies = iter(pipe.execute(raise_on_error=not with_ttl))
             for rkey in batch:
                 data = next(replies)
                 yield rkey, data, next(replies) if with_ttl else None
@@ -294,6 +296,16 @@ class Index:
                 excess = self.counter('size') - size_limit
         return count
 
+    def _check_type_error(self, key, exc, fix):
+        """Only a WRONGTYPE reply identifies a mistyped Redis key."""
+        # Kvrocks includes an extra prefix on Redis type errors.
+        message = str(exc).removeprefix('Invalid argument: ')
+        if not isinstance(exc, redis.ResponseError) or not message.startswith('WRONGTYPE'):
+            raise exc
+        warnings.warn('unexpected Redis type for %r' % key)
+        if fix:
+            self._redis.delete(key)
+
     def _read_bookkeeping(self, key, fix):
         """Rebuild a wrong-type bookkeeping key only on explicit repair."""
         try:
@@ -303,11 +315,7 @@ class Index:
                 return dict(self._redis.hscan_iter(key, count=_INDEX_PAGE_SIZE))
             return self._redis.hgetall(key)
         except redis.ResponseError as exc:
-            if 'WRONGTYPE' not in str(exc):
-                raise
-            warnings.warn('unexpected Redis type for %r' % key)
-            if fix:
-                self._redis.delete(key)
+            self._check_type_error(key, exc, fix)
             return {}
 
     def check(self, check_record, fix):
@@ -326,6 +334,11 @@ class Index:
                 scores.setdefault(rkey, None)
             keys = filter(self._is_entry_key, scores)
             for rkey, data, ttl in self._read_many(keys, with_ttl=True):
+                if isinstance(ttl, redis.RedisError):
+                    raise ttl
+                if isinstance(data, redis.RedisError):
+                    self._check_type_error(rkey, data, fix)
+                    continue
                 record = check_record(rkey, data, ttl, fix)
                 if record is None:
                     continue

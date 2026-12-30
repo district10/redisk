@@ -168,9 +168,9 @@ def test_bulk_maintenance_uses_bounded_non_transactional_batches(
         pipe = original(transaction=transaction)
         execute = pipe.execute
 
-        def record_size():
+        def record_size(**kwargs):
             sizes.append(len(pipe))
-            return execute()
+            return execute(**kwargs)
 
         pipe.execute = record_size
         return pipe

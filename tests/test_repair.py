@@ -193,3 +193,47 @@ def test_repair_propagates_directory_walk_failures(cache, monkeypatch):
         patcher.setattr('os.scandir', denied)
         with pytest.raises(PermissionError):
             cache.check(fix=True)
+
+
+def test_repair_handles_wrong_entry_type_without_losing_batch(cache, redis_client):
+    cache['good'] = 1
+    cache['damaged'] = b'x' * cache.disk_min_file_size
+    key = cache._rkey('damaged')
+    redis_client.delete(key)
+    redis_client.hset(key, 'value', 'wrong type')
+
+    assert cache.check()
+    assert redis_client.hget(key, 'value') == b'wrong type'
+    assert cache.check(fix=True)
+    assert 'damaged' not in cache
+    assert cache['good'] == 1
+    assert len(cache) == 1
+    assert cache.volume() == 0
+    assert cache.check() == []
+
+
+@pytest.mark.parametrize('position', [0, 1])
+def test_repair_propagates_per_command_permission_errors(
+    cache, redis_client, monkeypatch, position
+):
+    cache['good'] = 1
+    pipeline = redis_client.pipeline
+
+    def denied_read(**kwargs):
+        pipe = pipeline(**kwargs)
+        execute = pipe.execute
+
+        def restricted(**options):
+            replies = execute(**options)
+            replies[position] = redis.ResponseError('NOPERM on key named WRONGTYPE')
+            return replies
+
+        pipe.execute = restricted
+        return pipe
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(redis_client, 'pipeline', denied_read)
+        with pytest.raises(redis.ResponseError, match='NOPERM'):
+            cache.check(fix=True)
+    assert cache['good'] == 1
+    assert cache.check() == []
