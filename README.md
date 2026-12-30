@@ -161,8 +161,9 @@ Each namespace reserves three additional Redis keys.
 The Redis commands used for data and maintenance are `GET`, `SET` (with
 `PX`, `NX`, `XX` and optionally `GET`), `EXISTS`, `DEL`, `PTTL`, `SCAN`,
 `HGET`, `HSET`, `HINCRBY`, `HDEL`, `HGETALL`, `HSCAN`, `ZADD`, `ZSCORE`,
-`ZRANGE` and `ZREM`. On servers that reject the `GET` option of `SET`,
-overwrites fall back to separate `GET` and `SET` commands.
+`ZRANGE` and `ZREM`. Servers can support `SET GET` and still reject
+`SET NX GET`. The cache remembers which forms work and falls back to a
+separate `GET` when needed.
 
 ## Concurrency and recovery
 
@@ -171,12 +172,16 @@ bookkeeping and removing files are separate operations. Concurrent updates
 to one key can lose changes, particularly for `incr()`, `decr()`, `touch()`
 and `pop()`. Serialize these operations in your application when necessary.
 
-A failed request may have reached Redis. An interrupted write or a
-concurrent cleanup can leave stale references, incorrect totals or orphan
-files. A missing file is a cache miss even when `key in cache` still sees
-the Redis entry. Use `check()` to inspect the cache and pause writers before
-running `check(fix=True)`, which can otherwise remove files staged by a
-writer.
+A failed request may have reached Redis. For example, if a client retries
+an inline `add()` after losing the response, the retry can report `False`
+even when the first attempt succeeded. Identical inline records cannot
+identify the winning writer.
+
+An interrupted write or concurrent cleanup can leave stale references,
+incorrect totals or orphan files. A missing file is a cache miss even when
+`key in cache` still sees the Redis entry. Use `check()` to inspect the
+cache and pause writers before running `check(fix=True)`, which can
+otherwise remove files staged by a writer.
 
 ## API summary
 

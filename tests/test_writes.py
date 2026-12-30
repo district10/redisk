@@ -387,3 +387,54 @@ def test_third_writer_arriving_during_index_correction(
     assert cache.check() == []
     assert cache.clear() == 1
     assert cache.check() == []
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_replayed_inline_add_recovers_the_index_without_claiming_ownership(
+    cache, redis_client, monkeypatch, legacy
+):
+    if legacy:
+        cache._set_get = False
+    original = redis_client.set
+
+    def retry_after_lost_reply(*args, **kwargs):
+        original(*args, **kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(redis_client, 'set', retry_after_lost_reply)
+    assert not cache.add('key', 42)
+    assert cache['key'] == 42
+    assert len(cache) == 1
+    assert cache.check() == []
+
+
+def test_equal_inline_records_never_prove_a_successful_add(cache, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr('redisk.core.time', SimpleNamespace(time=lambda: 1234.5))
+    assert cache.add('key', 42)
+    assert not cache.add('key', 42)
+    assert len(cache) == 1
+    assert cache.check() == []
+
+
+def test_nx_get_can_be_unsupported_independently_of_set_get(
+    cache, redis_client, monkeypatch
+):
+    original = redis_client.set
+    probes = []
+
+    def reject_combination(*args, **kwargs):
+        if kwargs.get('get'):
+            probes.append(kwargs.get('nx', False))
+            if kwargs.get('nx'):
+                raise redis.ResponseError('syntax error')
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(redis_client, 'set', reject_combination)
+    assert cache.add('key', 1)
+    assert not cache.add('key', 2)
+    cache['key'] = 3
+    assert probes == [True, False]
+    assert cache['key'] == 3
+    assert cache.check() == []

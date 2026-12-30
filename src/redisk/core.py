@@ -131,6 +131,7 @@ class Cache:
             raise ValueError('cache_key_prefix must be a non-empty str or bytes')
 
         self._set_get = True
+        self._nx_get = True
         self._prefix = prefix
         self._key_prefix = cache_key_prefix
         if default_ttl is None:
@@ -245,20 +246,28 @@ class Cache:
             return self._ttl_ms(None)
         return max(1, min(ttl, MAX_TTL_SECS * 1000))
 
-    def _replace(self, rkey, data, ttl):
-        """Return the exact value replaced by SET GET when supported."""
-        if self._set_get:
+    def _publish(self, rkey, data, ttl, nx):
+        """Return whether SET succeeded and the previous value, if any."""
+        if self._set_get and (not nx or self._nx_get):
             try:
-                return self._redis.set(rkey, data, px=ttl, get=True)
+                previous = self._redis.set(rkey, data, px=ttl, nx=nx, get=True)
+                return not nx or previous is None, previous
             except redis.ResponseError as exc:
                 if 'syntax error' not in str(exc).lower():
                     raise
-                # Older servers reject the GET option. Remember that for
-                # subsequent writes, without swallowing other server errors.
-                self._set_get = False
+                # Some servers support SET GET but reject combining GET
+                # with NX. Remember the two capabilities independently.
+                if nx:
+                    self._nx_get = False
+                else:
+                    self._set_get = False
+        if nx:
+            if self._redis.set(rkey, data, px=ttl, nx=True):
+                return True, None
+            return False, self._redis.get(rkey)
         previous = self._redis.get(rkey)
         self._redis.set(rkey, data, px=ttl)
-        return previous
+        return True, previous
 
     def _store(
         self, key, rkey, value, ttl, *, read=False, tag=None, old=None, nx=False
@@ -271,6 +280,7 @@ class Cache:
         """
         size, mode, filename, db_value = self._disk.store(value, read, key=key)
         published = False
+        replayed_inline = False
         try:
             update = ttl is None
             if update:
@@ -282,17 +292,20 @@ class Cache:
             record = Record(now, now + ttl / 1000, tag, size, mode, filename, db_value)
             data = record.pack()
             try:
-                if nx or update:
-                    published = self._redis.set(rkey, data, px=ttl, nx=nx, xx=update)
-                    if nx and not published and filename is not None:
-                        # A transparent retry after a lost SET NX reply sees
-                        # our own write as a conflict. File names are unique.
-                        current = self._index.get_record(rkey)
-                        published = current is not None and current.filename == filename
+                if update:
+                    published = self._redis.set(rkey, data, px=ttl, xx=True)
                 else:
-                    previous = self._replace(rkey, data, ttl)
-                    published = True
-                    if previous is not None and previous != data:
+                    published, previous = self._publish(rkey, data, ttl, nx)
+                    if not published:
+                        # A lost SET NX reply can turn a retry into a conflict.
+                        # Only a unique filename proves ownership. An identical
+                        # inline record can be indexed but cannot prove success.
+                        if filename is None:
+                            replayed_inline = previous == data
+                        elif previous is not None:
+                            with suppress(ValueError, TypeError):
+                                published = Record.unpack(previous).filename == filename
+                    elif previous is not None and previous != data:
                         # SET GET can return our own write on retry. Recover
                         # the predecessor from the index in that case or if
                         # the old record is unreadable.
@@ -311,14 +324,15 @@ class Cache:
             if not published and filename is not None:
                 self._disk.remove(filename)
 
-        if not published:
+        if not published and not replayed_inline:
             return False
 
         # After SET succeeds, bookkeeping failures must never remove the
         # published file. check(fix=True) can reconcile the index and totals.
         volume = self._index.store(rkey, record, old)
-        self._cull(self.cull_limit, volume)
-        return True
+        if published:
+            self._cull(self.cull_limit, volume)
+        return bool(published)
 
     def set(self, key, value, expire=None, read=False, tag=None):
         """Set `key` and `value` item in cache.
@@ -379,7 +393,8 @@ class Cache:
         Similar to `set`, but only add to cache if key not present.
 
         Redis inserts the entry atomically with ``SET ... NX``. File creation
-        and bookkeeping are separate steps.
+        and bookkeeping are separate steps. A transparent retry of an inline
+        add after a lost reply can report False even if the first SET succeeded.
 
         When `read` is `True`, `value` should be a file-like object opened
         for reading in binary mode.
