@@ -1,9 +1,7 @@
 """Inline and file-backed value storage, derived from python-diskcache."""
 
-import codecs
 import contextlib as cl
 import functools as ft
-import io
 import json
 import os
 import os.path as op
@@ -94,70 +92,56 @@ class Disk:
         :return: (size, mode, filename, value) tuple
 
         """
-        # pylint: disable=unidiomatic-typecheck
-        type_value = type(value)
-        min_file_size = self.min_file_size
-
-        if (
-            (type_value is str and len(value) < min_file_size)
-            or (
-                type_value is int
-                and -9223372036854775808 <= value <= 9223372036854775807
-            )
-            or (type_value is float)
+        value_type = type(value)
+        if value_type is float or (
+            value_type is int and -(2**63) <= value < 2**63
         ):
             return 0, MODE_RAW, None, value
-        elif type_value is bytes:
-            if len(value) < min_file_size:
+
+        if value_type is bytes or value_type is str:
+            data = value if value_type is bytes else value.encode('utf-8')
+            if len(data) < self.min_file_size:
                 return 0, MODE_RAW, None, value
-            else:
-                filename, full_path = self._new_file(key, value)
-                self._write(full_path, io.BytesIO(value), 'xb')
-                return len(value), MODE_BINARY, filename, None
-        elif type_value is str:
-            filename, full_path = self._new_file(key, value)
-            self._write(full_path, io.StringIO(value), 'x', 'UTF-8')
-            size = op.getsize(full_path)
-            return size, MODE_TEXT, filename, None
+            mode = MODE_BINARY if value_type is bytes else MODE_TEXT
+            chunks = (data,)
         elif read:
-            reader = ft.partial(value.read, 2**22)
-            filename, full_path = self._new_file(key, value)
-            iterator = iter(reader, b'')
-            size = self._write(full_path, iterator, 'xb')
-            return size, MODE_BINARY, filename, None
+            mode = MODE_BINARY
+            chunks = iter(ft.partial(value.read, 2**22), b'')
         else:
-            result = _dumps(value)
+            data = _dumps(value)
+            if len(data) < self.min_file_size:
+                return 0, MODE_MSGPACK, None, data
+            mode = MODE_MSGPACK
+            chunks = (data,)
 
-            if len(result) < min_file_size:
-                return 0, MODE_MSGPACK, None, result
-            else:
-                filename, full_path = self._new_file(key, value)
-                self._write(full_path, io.BytesIO(result), 'xb')
-                return len(result), MODE_MSGPACK, filename, None
+        filename, full_path = self._new_file(key, value)
+        size = self._write(filename, full_path, chunks)
+        return size, mode, filename, None
 
-    def _write(self, full_path, iterator, mode, encoding=None):
-        full_dir, _ = op.split(full_path)
-
-        for count in range(1, 11):
-            with cl.suppress(OSError):
-                os.makedirs(full_dir)
-
+    def _write(self, filename, full_path, chunks):
+        """Write one buffer or a stream and remove incomplete files on error."""
+        directory = op.dirname(full_path)
+        for attempt in range(10):
             try:
-                # Another cache may have deleted the directory before
-                # the file could be opened.
-                writer = open(full_path, mode, encoding=encoding)
-            except OSError:
-                if count == 10:
-                    # Give up after 10 tries to open the file.
+                os.makedirs(directory, exist_ok=True)
+                writer = open(full_path, 'xb')
+                break
+            except FileNotFoundError:
+                # A concurrent removal can prune the directory before open.
+                if attempt == 9:
                     raise
-                continue
 
+        # Only clean up after exclusive creation succeeded. A filename
+        # collision must leave the other writer's file intact.
+        try:
             with writer:
                 size = 0
-                for chunk in iterator:
-                    size += len(chunk)
-                    writer.write(chunk)
+                for chunk in chunks:
+                    size += writer.write(chunk)
                 return size
+        except BaseException:
+            self.remove(filename)
+            raise
 
     def fetch(self, mode, filename, value, read):
         """Convert fields `mode`, `filename`, and `value` back to a value.
@@ -181,7 +165,7 @@ class Disk:
                     return reader.read()
         elif mode == MODE_TEXT:
             full_path = self._path(filename)
-            with open(full_path, 'r', encoding='UTF-8') as reader:
+            with open(full_path, 'r', encoding='utf-8', newline='') as reader:
                 return reader.read()
         elif mode == MODE_MSGPACK:
             if value is None:
@@ -205,7 +189,7 @@ class Disk:
 
         """
         # pylint: disable=unused-argument
-        hex_name = codecs.encode(os.urandom(16), 'hex').decode('utf-8')
+        hex_name = os.urandom(16).hex()
         sub_dir = op.join(hex_name[:2], hex_name[2:4])
         name = hex_name[4:] + '.val'
         filename = op.join(sub_dir, name)

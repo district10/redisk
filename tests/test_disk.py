@@ -61,3 +61,47 @@ def test_file_creation_rejects_linked_subdirectory(redis_client, tmp_path, cache
         cache['value'] = b'test'
     assert not list(outside.iterdir())
     assert not list(cache)
+
+
+@pytest.mark.parametrize('text', ['中文', 'ééé', 'a\r\nb\rc'])
+def test_text_threshold_is_in_bytes_and_newlines_round_trip(cache, text):
+    data = text.encode('utf-8')
+    cache.disk.min_file_size = len(data) + 1
+    cache['text'] = text
+    assert cache.volume() == 0
+    cache.disk.min_file_size = len(data)
+    cache['text'] = text
+    assert cache.volume() == len(data)
+    assert cache['text'] == text
+    assert cache.pop('text') == text
+    assert not list(Path(cache.directory).iterdir())
+
+
+def test_failed_stream_does_not_leave_a_partial_file(cache):
+    class FailedStream:
+        calls = 0
+
+        def read(self, size):
+            self.calls += 1
+            if self.calls == 1:
+                return b'partial data'
+            raise OSError('read failed')
+
+    cache['key'] = 1
+    with pytest.raises(OSError, match='read failed'):
+        cache.set('key', FailedStream(), read=True)
+    assert cache['key'] == 1
+    assert not list(Path(cache.directory).iterdir())
+    assert cache.check() == []
+
+
+def test_exclusive_file_creation_preserves_an_existing_value(tmp_path):
+    class FixedDisk(Disk):
+        def filename(self, key, value):
+            return 'fixed', str(tmp_path / 'fixed')
+
+    disk = FixedDisk(tmp_path)
+    disk.store(b'first', False)
+    with pytest.raises(FileExistsError):
+        disk.store(b'second', False)
+    assert (tmp_path / 'fixed').read_bytes() == b'first'
