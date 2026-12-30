@@ -410,38 +410,98 @@ class Cache:
         if record.size != old_size:
             self._meta_incr('size', record.size - old_size)
 
-    def _unindex(self, rkey, record=None):
-        """Release an index slot and its bytes. Return (removed, freed)."""
-        if record is None:
-            filename, size = self._file_info(rkey)
-            # A writer may have reused the key since the maintenance scan.
-            if self._redis.exists(rkey):
-                return False, 0
-        else:
-            filename, size = record.filename, record.size
+    def _release(self, count, files):
+        """Reconcile a batch of removed index slots and their offloads."""
+        if not files:
+            if count:
+                self._meta_incr('count', -count)
+            return 0
 
-        removed = self._redis.zrem(self._index_key, rkey)
-        if not removed and record is None:
-            return False, 0
-
+        size = sum(size for _, size in files.values())
         try:
-            if removed:
-                self._meta_incr('count', -1)
-            if size:
-                self._meta_incr('size', -size)
-            if filename is not None:
-                self._redis.hdel(self._files_key, rkey)
+            with self._redis.pipeline(transaction=False) as pipe:
+                pipe.hdel(self._files_key, *files)
+                if count:
+                    pipe.hincrby(self._meta_key, 'count', -count)
+                if size:
+                    pipe.hincrby(self._meta_key, 'size', -size)
+                pipe.execute()
         finally:
-            if filename is not None:
+            for filename, _ in files.values():
                 self._disk.remove(filename)
-        return bool(removed), size
+        return size
+
+    def _purge_stale(self, keys):
+        """Recheck expired keys and release only the slots we actually removed."""
+        if not keys:
+            return 0, 0
+
+        with self._redis.pipeline(transaction=False) as pipe:
+            for rkey in keys:
+                pipe.hget(self._files_key, rkey)
+                pipe.exists(rkey)
+            results = iter(pipe.execute())
+
+        candidates = {}
+        for rkey in keys:
+            data, exists = next(results), next(results)
+            if not exists:
+                candidates[rkey] = data
+        if not candidates:
+            return 0, 0
+
+        with self._redis.pipeline(transaction=False) as pipe:
+            for rkey in candidates:
+                pipe.zrem(self._index_key, rkey)
+            removed = pipe.execute()
+
+        files = {
+            rkey: _loads(candidates[rkey])
+            for rkey, deleted in zip(candidates, removed)
+            if deleted and candidates[rkey] is not None
+        }
+        count = sum(removed)
+        return count, self._release(count, files)
+
+    def _delete_records(self, records):
+        """Remove a batch, keeping per-entry DEL results for racing callers."""
+        if not records:
+            return 0
+        if len(records) == 1:
+            deleted = [self._redis.delete(next(iter(records)))]
+        else:
+            with self._redis.pipeline(transaction=False) as pipe:
+                for rkey in records:
+                    pipe.delete(rkey)
+                deleted = pipe.execute()
+
+        keys = [rkey for rkey, ok in zip(records, deleted) if ok]
+        if keys:
+            removed = self._redis.zrem(self._index_key, *keys)
+            files = {
+                key: (records[key].filename, records[key].size)
+                for key in keys if records[key].filename is not None
+            }
+            self._release(removed, files)
+        return len(keys)
 
     def _delete_record(self, rkey, record):
-        """Delete Redis key, index member, counters, and value file."""
-        if not self._redis.delete(rkey):
-            return False
-        self._unindex(rkey, record)
-        return True
+        return bool(self._delete_records({rkey: record}))
+
+    def _remove_matching(self, matches, *, purge_stale=False):
+        """Return separate totals for deleted entries and stale index slots."""
+        deleted = purged = 0
+        records = self._maintenance_records(include_index=purge_stale)
+        for batch in _batches(records):
+            if purge_stale:
+                stale = [key for key, record in batch if record is None]
+                removed, _ = self._purge_stale(stale)
+                purged += removed
+            deleted += self._delete_records({
+                key: record for key, record in batch
+                if record is not None and matches(record)
+            })
+        return deleted, purged
 
     def set(self, key, value, expire=None, read=False, tag=None):
         """Set `key` and `value` item in cache.
@@ -490,7 +550,7 @@ class Cache:
                     continue
                 record = self._get_record(rkey)
                 if record is None:
-                    _, freed = self._unindex(rkey)
+                    _, freed = self._purge_stale([rkey])
                     excess -= freed
                     if excess <= 0:
                         return count
@@ -904,11 +964,8 @@ class Cache:
         :return: count of items removed
 
         """
-        count = 0
-        for rkey, record in self._maintenance_records():
-            if record is not None and record.tag == tag:
-                count += self._delete_record(rkey, record)
-        return count
+        deleted, _ = self._remove_matching(lambda record: record.tag == tag)
+        return deleted
 
     def expire(self, now=None):
         """Remove expired items from cache and reconcile the index.
@@ -925,14 +982,11 @@ class Cache:
         if now is None:
             now = time.time()
 
-        count = 0
-        for rkey, record in self._maintenance_records(include_index=True):
-            if record is None:
-                removed, _ = self._unindex(rkey)
-                count += removed
-            elif record.expire_time is not None and record.expire_time <= now:
-                count += self._delete_record(rkey, record)
-        return count
+        def expired(record):
+            return record.expire_time is not None and record.expire_time <= now
+
+        deleted, purged = self._remove_matching(expired, purge_stale=True)
+        return deleted + purged
 
     def cull(self):
         """Cull items from cache until volume is less than size limit.
@@ -954,13 +1008,8 @@ class Cache:
         :return: count of items removed
 
         """
-        count = 0
-        for rkey, record in self._maintenance_records(include_index=True):
-            if record is None:
-                self._unindex(rkey)
-            else:
-                count += self._delete_record(rkey, record)
-        return count
+        deleted, _ = self._remove_matching(lambda record: True, purge_stale=True)
+        return deleted
 
     def iterkeys(self):
         """Iterate cache keys.

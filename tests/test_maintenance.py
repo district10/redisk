@@ -184,3 +184,21 @@ def test_bulk_maintenance_uses_bounded_non_transactional_batches(
         assert cache.check() == []
     assert 2 <= len(sizes) < 20
     assert max(sizes) <= 200
+
+
+def test_bulk_expiry_and_eviction_release_only_matching_files(cache, redis_client):
+    cache.disk.min_file_size = 16
+    keys = range(211)
+    for i in keys:
+        cache.set(i, b'x' * (i + 16), tag=i % 2)
+    redis_client.delete(*(cache._rkey(i) for i in keys if i % 3 == 0))
+    assert cache.expire() == sum(i % 3 == 0 for i in keys)
+    assert cache.evict(1) == sum(i % 2 and i % 3 != 0 for i in keys)
+    kept = {i for i in keys if i % 2 == 0 and i % 3 != 0}
+    assert set(cache) == kept
+    assert len(cache) == len(kept)
+    assert cache.volume() == sum(i + 16 for i in kept)
+    assert cache.check() == []
+    assert cache.clear() == len(kept)
+    assert cache.volume() == 0
+    assert cache.check() == []
