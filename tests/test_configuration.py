@@ -1,0 +1,71 @@
+"""Construction, client ownership and cache instance serialization."""
+
+import pickle
+from unittest.mock import Mock
+
+import pytest
+import redis
+
+from redisk import MAX_TTL_SECS, Cache, Disk, JSONDisk
+
+
+def test_pickle_preserves_namespace_ttl_and_disk_options(tmp_path):
+    with Cache(
+        'redis://localhost:6379/0',
+        tmp_path,
+        prefix='original',
+        cache_key_prefix='个性:',
+        default_ttl=1.25,
+        disk=JSONDisk,
+        disk_compress_level=6,
+        disk_min_file_size=42,
+    ) as cache:
+        with pickle.loads(pickle.dumps(cache)) as restored:
+            assert restored.cache_key_prefix == cache.cache_key_prefix
+            assert restored.default_ttl == 1.25
+            assert restored.prefix == 'original'
+            assert restored.disk_min_file_size == 42
+            assert isinstance(restored.disk, JSONDisk)
+            assert restored.disk.compress_level == 6
+
+
+def test_restore_legacy_cache_state(tmp_path):
+    restored = Cache.__new__(Cache)
+    restored.__setstate__(('redis://localhost:6379/0', str(tmp_path), 'old', Disk, {}))
+    with restored:
+        assert restored.cache_key_prefix == b'old:cache:'
+        assert restored.default_ttl == MAX_TTL_SECS
+
+
+def test_positional_disk_from_before_custom_prefixes(redis_client, tmp_path, cache_prefix):
+    with Cache(redis_client, tmp_path, cache_prefix, JSONDisk) as cache:
+        assert isinstance(cache.disk, JSONDisk)
+        assert cache.cache_key_prefix == (cache_prefix + ':cache:').encode()
+
+
+def test_file_in_place_of_directory_is_rejected(redis_client, tmp_path):
+    file = tmp_path / 'file'
+    file.touch()
+    with pytest.raises(FileExistsError):
+        Cache(redis_client, file)
+
+
+def test_reject_decoded_responses(tmp_path):
+    with redis.Redis(decode_responses=True) as client:
+        with pytest.raises(ValueError, match='decode_responses'):
+            Cache(client, tmp_path)
+
+
+def test_external_client_is_left_open(redis_client, tmp_path, monkeypatch):
+    close = Mock()
+    monkeypatch.setattr(redis_client, 'close', close)
+    with Cache(redis_client, tmp_path):
+        pass
+    close.assert_not_called()
+
+
+def test_settings_checked_before_creating_directories(redis_client, tmp_path):
+    folder = tmp_path / 'cache'
+    with pytest.raises(ValueError, match='unknown settings'):
+        Cache(redis_client, folder, unknown=True)
+    assert not folder.exists()

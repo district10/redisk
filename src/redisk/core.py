@@ -15,7 +15,6 @@ msgpack-serializable (None, bool, int, float, str, bytes, list, dict, and
 tuple, which is preserved via a msgpack extension type).
 """
 
-import errno
 import functools as ft
 import os
 import os.path as op
@@ -149,10 +148,14 @@ class Cache:
             ``disk_``-prefixed arguments for the Disk instance
 
         """
-        try:
-            assert issubclass(disk, Disk)
-        except (TypeError, AssertionError):
-            raise ValueError('disk must subclass redisk.Disk') from None
+        # Before cache_key_prefix was added, the fourth positional argument
+        # was the Disk subclass. A type cannot also be a valid entry prefix.
+        if isinstance(cache_key_prefix, type) and issubclass(cache_key_prefix, Disk):
+            if disk is not Disk:
+                raise ValueError('disk specified twice')
+            disk, cache_key_prefix = cache_key_prefix, None
+        if not isinstance(disk, type) or not issubclass(disk, Disk):
+            raise ValueError('disk must subclass redisk.Disk')
 
         if cache_key_prefix is None:
             cache_key_prefix = prefix + ':cache:'
@@ -160,38 +163,6 @@ class Cache:
             cache_key_prefix = cache_key_prefix.encode('utf-8')
         if not isinstance(cache_key_prefix, bytes) or not cache_key_prefix:
             raise ValueError('cache_key_prefix must be a non-empty str or bytes')
-
-        if offload_folder is None:
-            offload_folder = tempfile.mkdtemp(prefix='redisk-')
-        directory = str(offload_folder)
-        directory = op.expanduser(directory)
-        directory = op.realpath(op.expandvars(directory))
-
-        self._directory = directory
-
-        if not op.isdir(directory):
-            try:
-                os.makedirs(directory, 0o755)
-            except OSError as error:
-                if error.errno != errno.EEXIST:
-                    raise EnvironmentError(
-                        error.errno,
-                        'Cache directory "%s" does not exist'
-                        ' and could not be created' % self._directory,
-                    ) from None
-
-        # Setup Redis client. When a URL string is given, the client is
-        # created (and owned) by the cache; otherwise the given client-like
-        # object is used as-is and left open on close().
-
-        if isinstance(redis_conn_url, str):
-            self._redis_url = redis_conn_url
-            self._redis = redis.Redis.from_url(redis_conn_url)
-            self._owns_redis = True
-        else:
-            self._redis_url = None
-            self._redis = redis_conn_url
-            self._owns_redis = False
 
         self._prefix = prefix
         self._key_prefix = cache_key_prefix
@@ -205,36 +176,47 @@ class Cache:
         else:
             self._default_ttl = min(default_ttl, MAX_TTL_SECS)
 
-        # Setup settings.
-
-        sets = DEFAULT_SETTINGS.copy()
-        sets.update(settings)
-
-        unknown = set(sets) - set(DEFAULT_SETTINGS)
-        unknown = {key for key in unknown if not key.startswith('disk_')}
-
+        unknown = {
+            key for key in settings
+            if key not in DEFAULT_SETTINGS and not key.startswith('disk_')
+        }
         if unknown:
             raise ValueError('unknown settings: %s' % sorted(unknown))
 
-        if sets['eviction_policy'] not in EVICTION_POLICY:
+        self._settings = DEFAULT_SETTINGS | settings
+        self.statistics = self._settings['statistics']
+        self.eviction_policy = self._settings['eviction_policy']
+        self.size_limit = self._settings['size_limit']
+        self.cull_limit = self._settings['cull_limit']
+        if self.eviction_policy not in EVICTION_POLICY:
             raise ValueError(
                 'eviction_policy must be one of %r' % (EVICTION_POLICY,)
             )
 
-        self._settings = sets
-        self.statistics = sets['statistics']
-        self.eviction_policy = sets['eviction_policy']
-        self.size_limit = sets['size_limit']
-        self.cull_limit = sets['cull_limit']
-
-        # Setup Disk object.
-
-        kwargs = {
+        if offload_folder is None:
+            offload_folder = tempfile.mkdtemp(prefix='redisk-')
+        directory = op.expandvars(op.expanduser(str(offload_folder)))
+        self._directory = op.realpath(directory)
+        os.makedirs(self._directory, mode=0o755, exist_ok=True)
+        disk_settings = {
             key[5:]: value
-            for key, value in sets.items()
+            for key, value in self._settings.items()
             if key.startswith('disk_')
         }
-        self._disk = disk(directory, **kwargs)
+        self._disk = disk(self._directory, **disk_settings)
+
+        # Only URL-created clients belong to the cache.
+        if isinstance(redis_conn_url, str):
+            self._redis_url = redis_conn_url
+            self._redis = redis.Redis.from_url(redis_conn_url)
+        else:
+            self._redis_url = None
+            self._redis = redis_conn_url
+        pool = getattr(self._redis, 'connection_pool', None)
+        options = getattr(pool, 'connection_kwargs', {})
+        if isinstance(options, dict) and options.get('decode_responses'):
+            self.close()
+            raise ValueError('Redis clients must use decode_responses=False')
 
     @property
     def directory(self):
@@ -1130,7 +1112,7 @@ class Cache:
         connection URL; a client passed in by the caller is left open.
 
         """
-        if self._owns_redis:
+        if self._redis_url is not None:
             self._redis.close()
 
     def __enter__(self):
@@ -1160,7 +1142,11 @@ class Cache:
             self._directory,
             self._prefix,
             type(self._disk),
-            self._settings,
+            dict(
+                self._settings,
+                cache_key_prefix=self._key_prefix,
+                default_ttl=self._default_ttl,
+            ),
         )
 
     def __setstate__(self, state):
