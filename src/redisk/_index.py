@@ -3,6 +3,7 @@
 import re
 import warnings
 from itertools import islice
+from typing import NamedTuple, Optional
 
 import redis
 
@@ -17,6 +18,23 @@ def _batches(items):
     iterator = iter(items)
     while batch := list(islice(iterator, _BATCH_SIZE)):
         yield batch
+
+
+class _IndexChange(NamedTuple):
+    """What an index update replaced and how it changes the counters."""
+
+    previous_score: Optional[float]
+    previous_file: Optional[str]
+    added: int
+    delta: int
+    volume: int
+
+    def replaced(self, record):
+        return (
+            record is not None
+            and self.previous_score == record.store_time
+            and self.previous_file == record.filename
+        )
 
 
 class Index:
@@ -127,7 +145,44 @@ class Index:
             name, size = old.filename, old.size
         else:
             name, size = None, 0
-        return score, added, name, record.size - size, int(volume or 0)
+        return _IndexChange(score, name, added, record.size - size, int(volume or 0))
+
+    def _reconcile_overwrite(self, rkey, record, old_name, change):
+        """Restore the live reference when entry and index predecessors differ.
+
+        A delayed SET reply can arrive after a newer writer finishes. On
+        older servers two writers can also read the same predecessor with
+        separate GET and SET commands, leaving an unobserved file behind.
+        """
+        displaced = {change.previous_file, record.filename}
+        for _ in range(_MAX_CORRECTIONS):
+            current = self.get_record(rkey)
+            if current is None or (
+                current.store_time == record.store_time
+                and current.filename == record.filename
+            ):
+                break
+            correction = self._exchange(rkey, current)
+            change = change._replace(
+                added=change.added + correction.added,
+                delta=change.delta + correction.delta,
+                volume=correction.volume,
+            )
+            displaced.add(correction.previous_file)
+            if correction.replaced(record):
+                break
+            # Another writer intervened during correction. Bound the work
+            # on a hot key and leave residual drift to check().
+            displaced.add(current.filename)
+            record = current
+        else:
+            current = self.get_record(rkey)
+
+        if current is not None:
+            displaced.discard(current.filename)
+        for filename in displaced - {None, old_name}:
+            self._disk.remove(filename)
+        return change
 
     def store(self, rkey, record, old):
         """Account for a published entry, even after a retry or overlapping SET."""
@@ -135,51 +190,22 @@ class Index:
         if old_name is not None and old_name != record.filename:
             self._disk.remove(old_name)
 
-        score, added, name, delta, volume = self._exchange(rkey, record, old)
-        if not added and (old is None or score != old.store_time):
-            # The entry and the index had different predecessors. An older
-            # SET reply may have arrived after a newer writer finished. Keep
-            # the live reference and retire any superseded files, including
-            # those missed by a pre-6.2 GET followed by a separate SET.
-            displaced = {name, record.filename}
-            for _ in range(_MAX_CORRECTIONS):
-                current = self.get_record(rkey)
-                if current is None or (
-                    current.store_time == record.store_time
-                    and current.filename == record.filename
-                ):
-                    break
-                score, extra, name, change, volume = self._exchange(rkey, current)
-                added += extra
-                delta += change
-                displaced.add(name)
-                if score == record.store_time and name == record.filename:
-                    break
-                # Another writer intervened during correction. Bound the
-                # work on a hot key and leave residual drift to check().
-                displaced.add(current.filename)
-                record = current
-            else:
-                current = self.get_record(rkey)
+        change = self._exchange(rkey, record, old)
+        if not change.added and not change.replaced(old):
+            change = self._reconcile_overwrite(rkey, record, old_name, change)
+        elif change.previous_file not in (None, record.filename, old_name):
+            self._disk.remove(change.previous_file)
 
-            if current is not None:
-                displaced.discard(current.filename)
-            for filename in displaced - {None, old_name}:
-                self._disk.remove(filename)
-        elif name is not None and name not in (record.filename, old_name):
-            self._disk.remove(name)
-
-        if not added and not delta:
-            return volume
-
+        if not change.added and not change.delta:
+            return change.volume
         with self._redis.pipeline(transaction=False) as pipe:
-            if added:
-                pipe.hincrby(self.meta_key, 'count', added)
-            if delta:
+            if change.added:
+                pipe.hincrby(self.meta_key, 'count', change.added)
+            if change.delta:
                 # HINCRBY returns the new total, avoiding a separate HGET.
-                pipe.hincrby(self.meta_key, 'size', delta)
+                pipe.hincrby(self.meta_key, 'size', change.delta)
             results = pipe.execute()
-        return results[-1] if delta else volume
+        return results[-1] if change.delta else change.volume
 
     def _release(self, count, files):
         """Reconcile a batch of removed index slots and their offloads."""
