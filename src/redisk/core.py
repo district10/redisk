@@ -859,16 +859,17 @@ class Cache:
                 'cannot pickle a cache created from a client object;'
                 ' construct it with a Redis connection URL instead'
             )
+        # Preserve custom Disk constructor options alongside the current
+        # values of the public settings, which callers may have changed.
+        settings = self._settings.copy()
+        settings.update((name, getattr(self, name)) for name in DEFAULT_SETTINGS)
+        settings.update(cache_key_prefix=self._key_prefix, default_ttl=self._default_ttl)
         return (
             self._redis_url,
             self._directory,
             self._prefix,
             type(self._disk),
-            dict(
-                self._settings,
-                cache_key_prefix=self._key_prefix,
-                default_ttl=self._default_ttl,
-            ),
+            settings,
         )
 
     def __setstate__(self, state):

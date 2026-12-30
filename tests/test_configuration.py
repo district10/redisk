@@ -96,3 +96,18 @@ def test_default_directory_is_isolated(redis_client, tmp_path, monkeypatch):
 def test_duplicate_disk_is_rejected(redis_client, tmp_path):
     with pytest.raises(ValueError, match='disk specified twice'):
         Cache(redis_client, tmp_path, 'test', JSONDisk, disk=JSONDisk)
+
+
+def test_pickle_preserves_adjustments_to_live_settings(tmp_path):
+    with Cache(offload_folder=tmp_path) as cache:
+        cache.statistics = True
+        cache.size_limit = 12345
+        cache.cull_limit = 0
+        cache.eviction_policy = 'none'
+        cache.disk.min_file_size = 128
+        with pickle.loads(pickle.dumps(cache)) as restored:
+            assert restored.statistics
+            assert restored.size_limit == 12345
+            assert restored.cull_limit == 0
+            assert restored.eviction_policy == 'none'
+            assert restored.disk_min_file_size == 128
