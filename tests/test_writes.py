@@ -1,6 +1,8 @@
 """A file belongs to a Redis entry once its SET succeeds."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 import redis
@@ -279,4 +281,21 @@ def test_regular_writes_do_not_requery_size_after_updating_index(
         cache['key'] = b'x' * cache.disk_min_file_size
         cache['key'] = 'inline again'
     assert cache.volume() == 0
+    assert cache.check() == []
+
+
+def test_concurrent_add_keeps_only_the_winning_file(cache):
+    start = Barrier(8)
+
+    def add(value):
+        start.wait(timeout=10)
+        return cache.add('key', value)
+
+    values = [bytes([i]) * cache.disk_min_file_size for i in range(8)]
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        results = list(workers.map(add, values))
+    assert results.count(True) == 1
+    assert cache['key'] == values[results.index(True)]
+    assert len(cache) == 1
+    assert cache.volume() == cache.disk_min_file_size
     assert cache.check() == []
