@@ -171,6 +171,7 @@ class Cache:
         if not isinstance(cache_key_prefix, bytes) or not cache_key_prefix:
             raise ValueError('cache_key_prefix must be a non-empty str or bytes')
 
+        self._set_get = True
         self._prefix = prefix
         self._key_prefix = cache_key_prefix
         # Redis SCAN MATCH uses glob syntax, including backslash escapes.
@@ -341,6 +342,21 @@ class Cache:
         data = self._redis.get(rkey)
         return self._unpack(data) if data is not None else None
 
+    def _replace(self, rkey, data, ttl):
+        """Return the exact value replaced by SET GET when supported."""
+        if self._set_get:
+            try:
+                return self._redis.set(rkey, data, px=ttl, get=True)
+            except redis.ResponseError as exc:
+                if 'syntax error' not in str(exc).lower():
+                    raise
+                # Older servers reject the GET option. Remember that for
+                # subsequent writes, without swallowing other server errors.
+                self._set_get = False
+        previous = self._redis.get(rkey)
+        self._redis.set(rkey, data, px=ttl)
+        return previous
+
     def _store(self, key, rkey, value, ttl, *, read=False, tag=None, old=None, nx=False):
         """Publish a value, retaining its file only if SET takes ownership.
 
@@ -361,14 +377,24 @@ class Cache:
             record = _Record(now, now + ttl / 1000, tag, size, mode, filename, db_value)
             data = self._pack(record)
             try:
-                published = self._redis.set(rkey, data, px=ttl, nx=nx, xx=update)
+                if nx or update:
+                    published = self._redis.set(rkey, data, px=ttl, nx=nx, xx=update)
+                else:
+                    previous = self._replace(rkey, data, ttl)
+                    published = True
+                    if previous is not None:
+                        # A corrupt envelope can still have a valid reference
+                        # in the file hash, just like an expired entry.
+                        with suppress(ValueError, TypeError):
+                            old = self._unpack(previous)
             except (redis.ConnectionError, redis.TimeoutError):
                 # A lost reply is ambiguous. If Redis is still unavailable,
                 # leave a possible orphan for check() rather than break a hit.
                 if filename is not None:
                     published = True
-                    with suppress(redis.RedisError):
-                        published = self._redis.get(rkey) == data
+                    with suppress(redis.RedisError, ValueError, TypeError):
+                        current = self._get_record(rkey)
+                        published = current is not None and current.filename == filename
                 raise
         finally:
             if not published and filename is not None:
@@ -395,11 +421,19 @@ class Cache:
 
         if self._redis.zadd(self._index_key, {rkey: record.store_time}):
             self._meta_incr('count')
+            # A previous SET might not have reached its indexing step yet.
+            old_size = 0
         elif old is None:
             # A TTL-expired entry still occupied the slot. Recover its file
             # reference before publishing the replacement in the file hash.
             old_name, old_size = self._file_info(rkey)
-            if old_name is not None and old_name != record.filename:
+            if old_name is not None:
+                current = self._get_record(rkey)
+                if current is not None and current.filename == old_name:
+                    # A later write has already published its file metadata.
+                    # Never mistake that file for an expired predecessor.
+                    self._redis.zadd(self._index_key, {rkey: current.store_time})
+                    return
                 self._disk.remove(old_name)
 
         if record.filename is not None:
@@ -518,10 +552,8 @@ class Cache:
         :return: True if item was set
 
         """
-        rkey = self._rkey(key)
         return self._store(
-            key, rkey, value, self._ttl_ms(expire),
-            read=read, tag=tag, old=self._get_record(rkey),
+            key, self._rkey(key), value, self._ttl_ms(expire), read=read, tag=tag
         )
 
     def __setitem__(self, key, value):

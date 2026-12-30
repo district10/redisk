@@ -152,3 +152,68 @@ def test_default_ttl_cap(redis_client, tmp_path, cache_prefix):
     assert cache.default_ttl == MAX_TTL_SECS
     cache.incr('key')
     assert 0 < redis_client.pttl(cache._rkey('key')) <= MAX_TTL_SECS * 1000
+
+
+def test_slow_stream_replaces_the_value_live_at_publication(cache):
+    cache['key'] = 'inline'
+    other = b'o' * cache.disk_min_file_size
+
+    class Stream:
+        done = False
+
+        def read(self, size):
+            if self.done:
+                return b''
+            self.done = True
+            cache['key'] = other
+            return b'last value'
+
+    cache.set('key', Stream(), read=True)
+    assert cache['key'] == b'last value'
+    assert cache.volume() == len(b'last value')
+    assert cache.check() == []
+
+
+def test_delayed_bookkeeping_never_removes_a_newer_file(cache, redis_client, monkeypatch):
+    original = redis_client.set
+    newer = b'b' * cache.disk_min_file_size
+
+    def another_writer(*args, **kwargs):
+        result = original(*args, **kwargs)
+        with monkeypatch.context() as patcher:
+            patcher.setattr(redis_client, 'set', original)
+            cache['key'] = newer
+        return result
+
+    monkeypatch.setattr(redis_client, 'set', another_writer)
+    cache['key'] = b'a' * cache.disk_min_file_size
+    assert cache['key'] == newer
+    assert cache.volume() == len(newer)
+    assert cache.check() == []
+
+
+def test_set_get_fallback_for_older_servers(cache, redis_client, monkeypatch):
+    original = redis_client.set
+    probes = []
+
+    def legacy_set(*args, **kwargs):
+        if kwargs.get('get'):
+            probes.append(1)
+            raise redis.ResponseError('syntax error')
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(redis_client, 'set', legacy_set)
+    cache['key'] = b'a' * cache.disk_min_file_size
+    cache['key'] = 'updated'
+    assert cache['key'] == 'updated'
+    assert cache.check() == []
+    assert len(probes) == 1
+
+
+def test_overwrite_recovers_file_info_from_a_damaged_envelope(cache, redis_client):
+    cache['key'] = b'a' * cache.disk_min_file_size
+    redis_client.set(cache._rkey('key'), b'broken', ex=60)
+    cache['key'] = 'replaced'
+    assert cache['key'] == 'replaced'
+    assert cache.volume() == 0
+    assert cache.check() == []
