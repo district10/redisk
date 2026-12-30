@@ -91,3 +91,63 @@ def test_automatic_limit_is_distinct_from_manual_cull(cache):
     assert set(cache) == {1, 2, 3}
     assert cache.cull() == 3
     assert cache.check() == []
+
+
+@pytest.mark.parametrize('action', ['expire', 'cull', 'clear'])
+def test_server_expiry_reclaims_file_and_budget(cache, redis_client, action):
+    cache['file'] = b'x' * cache.disk_min_file_size
+    redis_client.delete(cache._rkey('file'))
+    assert cache.get('file') is None
+    assert getattr(cache, action)() == (0 if action == 'clear' else 1)
+    assert cache.volume() == 0
+    assert len(cache) == 0
+    assert cache.check() == []
+
+
+@pytest.mark.parametrize('method', ['set', 'add', 'incr'])
+def test_reuse_after_expiry_reclaims_old_file(cache, redis_client, method):
+    cache['key'] = b'x' * cache.disk_min_file_size
+    redis_client.delete(cache._rkey('key'))
+    getattr(cache, method)('key', 7)
+    assert cache['key'] == 7
+    assert cache.volume() == 0
+    assert len(cache) == 1
+    assert cache.check() == []
+
+
+def test_stale_files_do_not_force_live_files_out_of_cache(cache, redis_client):
+    blob = b'x' * cache.disk_min_file_size
+    cache.size_limit = len(blob)
+    cache['expired'] = blob
+    redis_client.delete(cache._rkey('expired'))
+    cache['live'] = blob
+    assert cache['live'] == blob
+    assert cache.volume() == len(blob)
+    assert cache.check() == []
+
+
+def test_repair_backfills_file_references_for_legacy_records(cache, redis_client):
+    blob = b'x' * cache.disk_min_file_size
+    cache['old'] = blob
+    redis_client.delete(cache._files_key)
+    assert cache.check()
+    assert not redis_client.exists(cache._files_key)
+    assert cache.check(fix=True)
+    assert cache.check() == []
+    assert cache['old'] == blob
+    redis_client.delete(cache._rkey('old'))
+    assert cache.expire() == 1
+    assert not redis_client.exists(cache._files_key)
+    assert cache.volume() == 0
+    assert cache.check() == []
+
+
+def test_expired_file_replaced_by_another_file(cache, redis_client):
+    blob = b'x' * cache.disk_min_file_size
+    cache['key'] = blob
+    redis_client.delete(cache._rkey('key'))
+    assert cache.add('key', blob * 2)
+    assert cache['key'] == blob * 2
+    assert cache.volume() == len(blob) * 2
+    assert len(cache) == 1
+    assert cache.check() == []

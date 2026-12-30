@@ -99,11 +99,14 @@ sharing a cache must see the same directory. Stored file names must be
 relative to that directory and must not traverse symlinks. Repair can
 remove unreferenced files, so keep unrelated files out of this directory.
 
-Two bookkeeping keys complete the picture:
+The cache keeps three bookkeeping keys.
 
 * `{prefix}:meta` — a hash with `count`, `size`, `hits`, `misses` counters.
 * `{prefix}:index` — a sorted set of entry keys scored by `store_time`,
   used for least-recently-stored eviction.
+* `{prefix}:files` — a hash mapping each file-backed entry key to its
+  MessagePack-encoded filename and size. This lets maintenance reclaim
+  files even after Redis expires the corresponding entries.
 
 ### Serialization
 
@@ -155,34 +158,32 @@ Offloaded value files are removed **immediately** when their entry is:
 * removed by `expire()` for records whose expire time has passed but which
   still exist (e.g. clock skew).
 
-The one exception is **TTL expiry**: when Redis expires a key on the server
-side, there is no hook to delete its file, so the file stays behind as an
-orphan. Orphan files are reclaimed by `check(fix=True)`, which walks
-`offload_folder` and deletes any file not referenced by a live record (it
-also corrects the `count`/`size` counters and prunes stale index members).
-Because every entry has a TTL of at most `MAX_TTL_SECS`, orphans are bounded
-— run `check(fix=True)` periodically (e.g. daily from a cron job) to reclaim
-them. `expire()` and `cull()` also purge stale index members left by TTL
-expiry, but only `check(fix=True)` removes the orphan files themselves.
+**Server-side TTL expiry** removes the Redis entry only. Run `expire()`
+periodically to release its file, index slot and disk budget. `cull()`
+and `clear()` also reclaim expired files, as does reusing an expired key.
+No background worker runs in the cache.
+
+**Upgrading from 0.2.0** keeps the same entry keys and record format.
+After upgrading all writers, pause writes and run `check(fix=True)` once
+to populate the file hash for existing entries and remove orphans.
+Run it again if a failed write leaves Redis and disk out of sync.
+Use `check()` without `fix` to inspect warnings first.
 
 Empty sub-directories are removed together with their last file (the
 `offload_folder` root itself is always kept).
 
 ### Consistency caveats
 
-Redis has no multi-key transactions without Lua, so `redisk` trades
-diskcache's strong atomicity for simplicity:
+`redisk` uses simple commands. Redis updates and filesystem operations
+are separate, so concurrent writes and failures can leave stale metadata.
 
-* `incr`/`decr` and `pop` are **not atomic** (GET + SET/DEL). `add` **is**
-  atomic (`SET ... NX`).
-* When an entry expires via TTL, its offloaded file, index member, and the
-  `count`/`size` counters are not updated immediately. They are reconciled
-  lazily: `expire()` and `cull()` purge stale index members, and
-  `check(fix=True)` removes orphan files and corrects the counters. Run
-  `check(fix=True)` periodically (e.g. from a cron job) if you rely on
-  `len(cache)` / `volume()` being exact.
-* `len(cache)` counts items including possibly-expired ones (same semantics
-  as diskcache).
+* `add` uses atomic `SET ... NX` for the entry. The file, index and
+  counters are updated separately.
+* `incr`, `decr`, `touch`, and `pop` read before writing or deleting.
+  Concurrent updates to the same key can lose changes.
+* `len(cache)` and `volume()` include server-expired entries until cleanup.
+  Use `expire()` for routine cleanup and `check(fix=True)` for recovery.
+  Run repair with writers stopped to avoid removing newly staged files.
 
 ## API summary
 

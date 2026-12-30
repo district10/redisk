@@ -171,6 +171,7 @@ class Cache:
         self._key_pattern = re.sub(rb'([*?\[\]\\])', rb'\\\1', cache_key_prefix) + b'*'
         self._meta_key = (prefix + ':meta').encode('utf-8')
         self._index_key = (prefix + ':index').encode('utf-8')
+        self._files_key = (prefix + ':files').encode('utf-8')
 
         if default_ttl is None:
             self._default_ttl = MAX_TTL_SECS
@@ -263,7 +264,7 @@ class Cache:
         """Do not trust a glob match or a stale index member on its own."""
         return (
             rkey.startswith(self._key_prefix)
-            and rkey not in (self._meta_key, self._index_key)
+            and rkey not in (self._meta_key, self._index_key, self._files_key)
             and rkey.startswith((b'b', b's', b'i', b'f', b'm'), len(self._key_prefix))
         )
 
@@ -359,34 +360,68 @@ class Cache:
 
         # After SET succeeds, bookkeeping failures must never remove the
         # published file. check(fix=True) can reconcile the index and totals.
-        if old is not None and old.filename is not None:
-            self._disk.remove(old.filename)
-        # A TTL-expired key can still occupy a slot in the index.
-        if self._redis.zadd(self._index_key, {rkey: now}):
-            self._meta_incr('count')
-        self._meta_incr('size', size if old is None else size - old.size)
+        self._index_record(rkey, record, old)
         self._cull(self.cull_limit)
         return True
 
-    def _unindex(self, rkey):
-        """Adjust the count once, even when two callers purge a stale key."""
-        if self._redis.zrem(self._index_key, rkey):
-            self._meta_incr('count', -1)
-            return True
-        return False
+    def _file_info(self, rkey):
+        """Look up an offload even after Redis has expired the entry."""
+        data = self._redis.hget(self._files_key, rkey)
+        return _loads(data) if data is not None else (None, 0)
+
+    def _index_record(self, rkey, record, old):
+        old_name, old_size = (old.filename, old.size) if old else (None, 0)
+        if old_name is not None:
+            self._disk.remove(old_name)
+
+        if self._redis.zadd(self._index_key, {rkey: record.store_time}):
+            self._meta_incr('count')
+        elif old is None:
+            # A TTL-expired entry still occupied the slot. Recover its file
+            # reference before publishing the replacement in the file hash.
+            old_name, old_size = self._file_info(rkey)
+            if old_name is not None and old_name != record.filename:
+                self._disk.remove(old_name)
+
+        if record.filename is not None:
+            data = _dumps([record.filename, record.size])
+            self._redis.hset(self._files_key, rkey, data)
+        elif old_name is not None:
+            self._redis.hdel(self._files_key, rkey)
+        if record.size != old_size:
+            self._meta_incr('size', record.size - old_size)
+
+    def _unindex(self, rkey, record=None):
+        """Release an index slot and its bytes. Return (removed, freed)."""
+        if record is None:
+            filename, size = self._file_info(rkey)
+            # A writer may have reused the key since the maintenance scan.
+            if self._redis.exists(rkey):
+                return False, 0
+        else:
+            filename, size = record.filename, record.size
+
+        removed = self._redis.zrem(self._index_key, rkey)
+        if not removed and record is None:
+            return False, 0
+
+        try:
+            if removed:
+                self._meta_incr('count', -1)
+            if size:
+                self._meta_incr('size', -size)
+            if filename is not None:
+                self._redis.hdel(self._files_key, rkey)
+        finally:
+            if filename is not None:
+                self._disk.remove(filename)
+        return bool(removed), size
 
     def _delete_record(self, rkey, record):
         """Delete Redis key, index member, counters, and value file."""
         if not self._redis.delete(rkey):
             return False
-
-        try:
-            self._unindex(rkey)
-            if record.size:
-                self._meta_incr('size', -record.size)
-        finally:
-            if record.filename is not None:
-                self._disk.remove(record.filename)
+        self._unindex(rkey, record)
         return True
 
     def set(self, key, value, expire=None, read=False, tag=None):
@@ -436,7 +471,10 @@ class Cache:
                     continue
                 record = self._get_record(rkey)
                 if record is None:
-                    self._unindex(rkey)
+                    _, freed = self._unindex(rkey)
+                    excess -= freed
+                    if excess <= 0:
+                        return count
                 elif not record.size:
                     # Inline entries cannot release disk space. Only retained
                     # members advance the offset in the shrinking sorted set.
@@ -742,6 +780,7 @@ class Cache:
         # pylint: disable=too-many-branches
         with warnings.catch_warnings(record=True) as warns:
             filenames = set()
+            files = self._redis.hgetall(self._files_key)
             count = 0
             size = 0
 
@@ -780,9 +819,19 @@ class Cache:
                                     continue
 
                         filenames.add(full_path)
+                        expected = _dumps([record.filename, record.size])
+                        if files.pop(rkey, None) != expected:
+                            warnings.warn('wrong or missing file reference: %r' % rkey)
+                            if fix:
+                                self._redis.hset(self._files_key, rkey, expected)
 
                 count += 1
                 size += record.size
+
+            for rkey in files:
+                warnings.warn('stale file reference: %r' % rkey)
+                if fix:
+                    self._redis.hdel(self._files_key, rkey)
 
             # Check file system against record filenames.
 
@@ -875,7 +924,8 @@ class Cache:
         count = 0
         for rkey, record in self._maintenance_records(include_index=True):
             if record is None:
-                count += self._unindex(rkey)
+                removed, _ = self._unindex(rkey)
+                count += removed
             elif record.expire_time is not None and record.expire_time <= now:
                 count += self._delete_record(rkey, record)
         return count
