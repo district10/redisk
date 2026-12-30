@@ -247,3 +247,17 @@ def test_repair_with_paged_index_and_offload_references(
     assert cache.volume() == 22 * len(b'file')
     assert cache.clear() == 22
     assert cache.check() == []
+
+
+def test_lost_metadata_does_not_expose_negative_count_or_disk_usage(cache, redis_client):
+    cache['file'] = b'size' * cache.disk_min_file_size
+    redis_client.delete(cache._meta_key)
+    assert cache.delete('file')
+    assert len(cache) == 0
+    assert cache.volume() == 0
+    # The audit still sees and repairs the raw inconsistent counters.
+    assert cache.check(fix=True)
+    assert cache.check() == []
+    cache['new'] = b'v' * cache.disk_min_file_size
+    assert len(cache) == 1
+    assert cache.volume() == cache.disk_min_file_size

@@ -113,8 +113,11 @@ class Index:
         self._redis.hincrby(self.meta_key, field, delta)
 
     def counter(self, field):
+        # A decrement after Redis evicts the metadata hash can start from
+        # zero. Keep estimates nonnegative, especially for Python's len().
+        # check() inspects the raw hash and can still detect this drift.
         value = self._redis.hget(self.meta_key, field)
-        return 0 if value is None else int(value)
+        return 0 if value is None else max(0, int(value))
 
     def get_record(self, rkey):
         data = self._redis.get(rkey)
