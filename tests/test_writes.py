@@ -330,3 +330,54 @@ def test_overwrite_between_index_update_and_accounting(
     assert cache.clear() == 1
     assert cache.volume() == 0
     assert cache.check() == []
+
+
+def test_legacy_overwrite_reclaims_an_unobserved_predecessor(
+    cache, redis_client, monkeypatch
+):
+    # Both clients read an empty key before either legacy SET succeeds.
+    cache._set_get = False
+    original = redis_client.set
+    first = b'a' * cache.disk_min_file_size
+    second = b'b' * (cache.disk_min_file_size + 1)
+
+    def delayed_set(*args, **kwargs):
+        reply = original(*args, **kwargs)
+        with monkeypatch.context() as patcher:
+            patcher.setattr(redis_client, 'set', original)
+            patcher.setattr(redis_client, 'get', lambda key: None)
+            cache['key'] = second
+        return reply
+
+    monkeypatch.setattr(redis_client, 'set', delayed_set)
+    cache['key'] = first
+    assert cache['key'] == second
+    assert cache.volume() == len(second)
+    assert cache.check() == []
+
+
+def test_third_writer_arriving_during_index_correction(cache, redis_client, monkeypatch):
+    cache.disk.min_file_size = 4
+    cache['key'] = b'initial'
+    original_set = redis_client.set
+    get_record = cache._index.get_record
+
+    def delayed_set(*args, **kwargs):
+        result = original_set(*args, **kwargs)
+        monkeypatch.setattr(redis_client, 'set', original_set)
+        cache['key'] = b'second'
+        monkeypatch.setattr(cache._index, 'get_record', delayed_read)
+        return result
+
+    def delayed_read(rkey):
+        result = get_record(rkey)
+        monkeypatch.setattr(cache._index, 'get_record', get_record)
+        cache['key'] = b'third value'
+        return result
+
+    monkeypatch.setattr(redis_client, 'set', delayed_set)
+    cache['key'] = b'first'
+    assert cache['key'] == b'third value'
+    assert cache.check() == []
+    assert cache.clear() == 1
+    assert cache.check() == []

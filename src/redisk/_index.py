@@ -10,6 +10,7 @@ from ._codec import Record, _dumps, _loads
 
 _BATCH_SIZE = 100
 _INDEX_PAGE_SIZE = 1000
+_MAX_CORRECTIONS = 3
 
 
 def _batches(items):
@@ -136,20 +137,38 @@ class Index:
 
         score, added, name, delta, volume = self._exchange(rkey, record, old)
         if not added and (old is None or score != old.store_time):
-            # A later writer may already have finished indexing before our
-            # SET reply arrived. Restore its reference and include both
-            # changes in the byte total, even if the two cancel out.
-            current = self.get_record(rkey)
-            if current is not None and (
-                current.store_time != record.store_time or current.filename != record.filename
-            ):
-                _, extra, _, correction, volume = self._exchange(rkey, current)
+            # The entry and the index had different predecessors. An older
+            # SET reply may have arrived after a newer writer finished. Keep
+            # the live reference and retire any superseded files, including
+            # those missed by a pre-6.2 GET followed by a separate SET.
+            displaced = {name, record.filename}
+            for _ in range(_MAX_CORRECTIONS):
+                current = self.get_record(rkey)
+                if current is None or (
+                    current.store_time == record.store_time
+                    and current.filename == record.filename
+                ):
+                    break
+                score, extra, name, change, volume = self._exchange(rkey, current)
                 added += extra
-                delta += correction
-                name = None
+                delta += change
+                displaced.add(name)
+                if score == record.store_time and name == record.filename:
+                    break
+                # Another writer intervened during correction. Bound the
+                # work on a hot key and leave residual drift to check().
+                displaced.add(current.filename)
+                record = current
+            else:
+                current = self.get_record(rkey)
 
-        if name is not None and name not in (record.filename, old_name):
+            if current is not None:
+                displaced.discard(current.filename)
+            for filename in displaced - {None, old_name}:
+                self._disk.remove(filename)
+        elif name is not None and name not in (record.filename, old_name):
             self._disk.remove(name)
+
         if not added and not delta:
             return volume
 
