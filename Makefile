@@ -1,8 +1,24 @@
-all:
-	@echo nothing special
+PYTHON ?= python3
+TWINE ?= $(PYTHON) -m pipx run --spec 'twine>=7' twine
+VERSION = $(shell awk -F "'" '/^__version__ = / { print $$2 }' src/redisk/__init__.py)
+SDIST = dist/redisk-$(VERSION).tar.gz
+
+.PHONY: all test clean sdist check-sdist release
+
+all: test
+
+test:
+	PYTHONPATH=src $(PYTHON) -m pytest
+
 clean:
-	rm -rf dist/*
+	rm -f dist/redisk-*.tar.gz dist/redisk-*.whl
+
 sdist:
-	python3 -m pipx run build --sdist
-release:
-	twine upload dist/redisk-*.tar.gz -r pypi
+	$(PYTHON) -m pipx run --spec build pyproject-build --sdist
+
+check-sdist:
+	test -n "$(VERSION)"
+	$(TWINE) check --strict "$(SDIST)"
+
+release: check-sdist
+	$(TWINE) upload "$(SDIST)" -r pypi

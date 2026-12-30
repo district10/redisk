@@ -26,8 +26,6 @@ import pytest
 
 import redisk as dc
 
-pytestmark = pytest.mark.filterwarnings('ignore', category=dc.EmptyDirWarning)
-
 
 def test_init(cache):
     for key, value in dc.DEFAULT_SETTINGS.items():
@@ -44,11 +42,11 @@ def test_init_path(cache):
     assert cache.directory == other.directory
 
 
-def test_init_disk(redis_client, tmp_path):
+def test_init_disk(redis_client, tmp_path, cache_prefix):
     with dc.Cache(
         redis_client,
         str(tmp_path / 'offload'),
-        prefix='redisk-test-init-disk',
+        prefix=cache_prefix,
         disk_min_file_size=2**20,
     ) as cache:
         key = (None, 0, 'abc')
@@ -79,11 +77,11 @@ def test_eviction_policy_valueerror(cache):
         )
 
 
-def test_custom_disk(redis_client, tmp_path):
+def test_custom_disk(redis_client, tmp_path, cache_prefix):
     with dc.Cache(
         redis_client,
         str(tmp_path / 'offload'),
-        prefix='redisk-test-custom-disk',
+        prefix=cache_prefix,
         disk=dc.JSONDisk,
         disk_compress_level=6,
     ) as cache:
@@ -108,13 +106,13 @@ class SHA256FilenameDisk(dc.Disk):
         return filename, full_path
 
 
-def test_custom_filename_disk(redis_client, tmp_path):
+def test_custom_filename_disk(redis_client, tmp_path, cache_prefix):
     directory = str(tmp_path / 'offload')
 
     with dc.Cache(
         redis_client,
         directory,
-        prefix='redisk-test-sha256-disk',
+        prefix=cache_prefix,
         disk=SHA256FilenameDisk,
     ) as cache:
         for count in range(100, 200):
@@ -204,7 +202,7 @@ def test_get_keyerror4(cache):
     cache.stats(enable=True)
     cache[0] = b'abcd' * 2**20
 
-    with mock.patch('redisk.core.open', func):
+    with mock.patch('redisk.disk.open', func):
         with pytest.raises((IOError, KeyError, OSError)):
             cache[0]
 
@@ -795,8 +793,7 @@ def test_constant():
 
 
 def test_memoize(cache):
-    # Values must fit in 64-bit integers (msgpack), so fib(1000) is out;
-    # fib(89) is the largest that fits.
+    # Keep the Fibonacci numbers within the MessagePack integer range.
     count = 90
 
     def fibiter(num):
@@ -881,6 +878,6 @@ def test_cleanup_dirs(cache):
 
 def test_disk_write_os_error(cache):
     func = mock.Mock(side_effect=[OSError] * 10)
-    with mock.patch('redisk.core.open', func):
+    with mock.patch('redisk.disk.open', func):
         with pytest.raises(OSError):
             cache[0] = '\0' * 2**20

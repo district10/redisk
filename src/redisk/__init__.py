@@ -38,7 +38,10 @@ __all__ = [
 ]
 
 __title__ = 'redisk'
-__version__ = '0.2.0'
-__build__ = 0x000200
+__version__ = '0.3.0'
+__build__ = 0x000300
 __license__ = 'Apache 2.0'
-__copyright__ = 'Copyright 2026 TANG ZHIXIONG; derived from python-diskcache, Copyright 2016-2023 Grant Jenks'
+__copyright__ = (
+    'Copyright 2026 TANG ZHIXIONG; derived from python-diskcache, '
+    'Copyright 2016-2023 Grant Jenks'
+)
