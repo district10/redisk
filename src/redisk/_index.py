@@ -101,53 +101,61 @@ class Index:
         data = self._redis.get(rkey)
         return Record.unpack(data) if data is not None else None
 
+    def _exchange(self, rkey, record, old=None):
+        """Read and replace the indexed score and file in one pipeline.
+
+        Keep each read next to its write. The commands are not atomic, but
+        another writer can finish while the pipeline reply is in flight.
+        Charge the difference from the reference this write displaced.
+        """
+        with self._redis.pipeline(transaction=False) as pipe:
+            pipe.zscore(self.index_key, rkey)
+            pipe.zadd(self.index_key, {rkey: record.store_time})
+            pipe.hget(self.files_key, rkey)
+            if record.filename is None:
+                pipe.hdel(self.files_key, rkey)
+            else:
+                pipe.hset(self.files_key, rkey, _dumps([record.filename, record.size]))
+            pipe.hget(self.meta_key, 'size')
+            score, added, file_info, _, volume = pipe.execute()
+
+        if file_info is not None:
+            name, size = _loads(file_info)
+        elif old is not None and score == old.store_time:
+            # An entry from before the file hash was introduced.
+            name, size = old.filename, old.size
+        else:
+            name, size = None, 0
+        return score, added, name, record.size - size, int(volume or 0)
+
     def store(self, rkey, record, old):
         """Account for a published entry, even after a retry or overlapping SET."""
         old_name = old.filename if old is not None else None
         if old_name is not None and old_name != record.filename:
             self._disk.remove(old_name)
 
-        with self._redis.pipeline(transaction=False) as pipe:
-            pipe.zscore(self.index_key, rkey)
-            pipe.hget(self.files_key, rkey)
-            pipe.zadd(self.index_key, {rkey: record.store_time})
-            pipe.hget(self.meta_key, 'size')
-            score, file_info, added, volume = pipe.execute()
-        volume = int(volume or 0)
-
+        score, added, name, delta, volume = self._exchange(rkey, record, old)
         if not added and (old is None or score != old.store_time):
-            # The index did not describe our predecessor. Distinguish an
-            # expired or replayed entry from a later writer that finished
-            # indexing before our SET reply arrived.
+            # A later writer may already have finished indexing before our
+            # SET reply arrived. Restore its reference and include both
+            # changes in the byte total, even if the two cancel out.
             current = self.get_record(rkey)
             if current is not None and (
                 current.store_time != record.store_time or current.filename != record.filename
             ):
-                self._redis.zadd(self.index_key, {rkey: current.store_time})
-                return volume
+                _, extra, _, correction, volume = self._exchange(rkey, current)
+                added += extra
+                delta += correction
+                name = None
 
-        # Only subtract bytes actually accounted for in the index. An
-        # overlapping SET may have replaced an unindexed intermediate file.
-        old_size = 0
-        if file_info is not None:
-            name, old_size = _loads(file_info)
-            if name not in (record.filename, old_name):
-                self._disk.remove(name)
-        elif old is not None and score == old.store_time:
-            old_size = old.size  # File written before the file hash existed.
-
-        delta = record.size - old_size
-        if not added and not delta and record.filename is None and file_info is None:
+        if name is not None and name not in (record.filename, old_name):
+            self._disk.remove(name)
+        if not added and not delta:
             return volume
 
         with self._redis.pipeline(transaction=False) as pipe:
             if added:
-                pipe.hincrby(self.meta_key, 'count', 1)
-            if record.filename is not None:
-                data = _dumps([record.filename, record.size])
-                pipe.hset(self.files_key, rkey, data)
-            elif file_info is not None:
-                pipe.hdel(self.files_key, rkey)
+                pipe.hincrby(self.meta_key, 'count', added)
             if delta:
                 # HINCRBY returns the new total, avoiding a separate HGET.
                 pipe.hincrby(self.meta_key, 'size', delta)

@@ -299,3 +299,34 @@ def test_concurrent_add_keeps_only_the_winning_file(cache):
     assert len(cache) == 1
     assert cache.volume() == cache.disk_min_file_size
     assert cache.check() == []
+
+
+@pytest.mark.parametrize('first', [b'first file', b'f'])
+@pytest.mark.parametrize('second', [b'second file', b's'])
+def test_overwrite_between_index_update_and_accounting(
+    cache, redis_client, monkeypatch, first, second
+):
+    cache.disk.min_file_size = 4
+    cache['key'] = b'original'
+    original = redis_client.pipeline
+
+    def interleaved(**options):
+        pipe = original(**options)
+        execute = pipe.execute
+
+        def delayed_reply(**kwargs):
+            replies = execute(**kwargs)
+            cache['key'] = second
+            return replies
+
+        pipe.execute = delayed_reply
+        monkeypatch.setattr(redis_client, 'pipeline', original)
+        return pipe
+
+    monkeypatch.setattr(redis_client, 'pipeline', interleaved)
+    cache['key'] = first
+    assert cache['key'] == second
+    assert cache.check() == []
+    assert cache.clear() == 1
+    assert cache.volume() == 0
+    assert cache.check() == []
