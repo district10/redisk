@@ -4,6 +4,8 @@ import re
 import warnings
 from itertools import islice
 
+import redis
+
 from ._codec import Record, _dumps, _loads
 
 _BATCH_SIZE = 100
@@ -266,12 +268,27 @@ class Index:
                 excess = self.counter('size') - size_limit
         return count
 
+    def _read_bookkeeping(self, key, fix):
+        """Rebuild a wrong-type bookkeeping key only on explicit repair."""
+        try:
+            if key == self.index_key:
+                return dict(self._redis.zrange(key, 0, -1, withscores=True))
+            return self._redis.hgetall(key)
+        except redis.ResponseError as exc:
+            if 'WRONGTYPE' not in str(exc):
+                raise
+            warnings.warn('unexpected Redis type for %r' % key)
+            if fix:
+                self._redis.delete(key)
+            return {}
+
     def check(self, check_record, fix):
         """Compare bookkeeping with live records verified by the cache."""
         with warnings.catch_warnings(record=True) as issues:
             warnings.simplefilter('always')
-            scores = dict(self._redis.zrange(self.index_key, 0, -1, withscores=True))
-            files = self._redis.hgetall(self.files_key)
+            scores = self._read_bookkeeping(self.index_key, fix)
+            files = self._read_bookkeeping(self.files_key, fix)
+            meta = self._read_bookkeeping(self.meta_key, fix)
             filenames = set()
             count = size = 0
 
@@ -306,7 +323,7 @@ class Index:
 
             for field, expected in (('count', count), ('size', size)):
                 try:
-                    actual = self.counter(field)
+                    actual = int(meta.get(field.encode(), 0))
                 except ValueError:
                     actual = None
                 if actual != expected:

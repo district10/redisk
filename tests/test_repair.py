@@ -3,9 +3,11 @@
 import warnings
 from pathlib import Path
 
+import msgpack
 import pytest
+import redis
 
-from redisk import EmptyDirWarning, UnknownFileWarning
+from redisk import Cache, Disk, EmptyDirWarning, UnknownFileWarning
 
 
 def test_repair_restores_missing_and_incorrect_index_scores(cache, redis_client):
@@ -83,8 +85,70 @@ def test_transient_filesystem_error_does_not_drop_records(cache, monkeypatch):
         raise PermissionError(13, 'permission denied', path)
 
     with monkeypatch.context() as patcher:
-        patcher.setattr('os.path.getsize', denied)
+        patcher.setattr(cache.disk, '_check_size', denied)
         with pytest.raises(PermissionError):
             cache.check(fix=True)
     assert cache['key'] == data
     assert cache.check() == []
+
+
+@pytest.mark.parametrize('name', ['index', 'meta', 'files'])
+def test_rebuild_bookkeeping_with_wrong_redis_type(cache, redis_client, name):
+    cache['inline'] = 1
+    blob = b'v' * cache.disk_min_file_size
+    cache['file'] = blob
+    key = '%s:%s' % (cache.prefix, name)
+    redis_client.set(key, b'not the expected type')
+
+    assert cache.check()
+    assert redis_client.get(key) == b'not the expected type'
+    assert cache.check(fix=True)
+    assert cache.check() == []
+    assert len(cache) == 2
+    assert cache.volume() == len(blob)
+    assert cache['inline'] == 1
+    assert cache['file'] == blob
+    assert cache.clear() == 2
+
+
+@pytest.mark.parametrize('mode', [2, 3, 4, 88])
+def test_repair_invalid_storage_fields(cache, redis_client, mode):
+    cache['broken'] = 1
+    rkey = cache._rkey('broken')
+    data = msgpack.unpackb(redis_client.get(rkey))
+    data[4:] = [mode, None, None]
+    redis_client.set(rkey, msgpack.packb(data), ex=60)
+    assert cache.get('broken', 'missing') == 'missing'
+    assert cache.check()
+    assert cache.check(fix=True)
+    assert 'broken' not in cache
+    assert cache.check() == []
+
+
+def test_repair_does_not_hide_unrelated_redis_errors(cache, redis_client, monkeypatch):
+    cache['live'] = 42
+
+    def denied(*args, **kwargs):
+        raise redis.ResponseError('permission denied')
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(redis_client, 'hgetall', denied)
+        with pytest.raises(redis.ResponseError, match='permission denied'):
+            cache.check(fix=True)
+    assert cache.check() == []
+    assert cache['live'] == 42
+
+
+def test_repair_respects_custom_disk_modes(redis_client, tmp_path, cache_prefix):
+    class CustomDisk(Disk):
+        def store(self, value, read, key):
+            return 0, 88, None, value
+
+        def fetch(self, mode, filename, value, read):
+            assert mode == 88
+            return value
+
+    cache = Cache(redis_client, tmp_path, prefix=cache_prefix, disk=CustomDisk)
+    cache['key'] = 'ok'
+    assert cache.check(fix=True) == []
+    assert cache['key'] == 'ok'

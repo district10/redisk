@@ -5,6 +5,7 @@ import functools as ft
 import json
 import os
 import os.path as op
+import stat
 import warnings
 import zlib
 
@@ -182,6 +183,33 @@ class Disk:
                     return _loads(reader.read())
             else:
                 return _loads(value)
+
+        raise OSError('unknown storage mode: %r' % (mode,))
+
+    def _check_size(self, record):
+        """Check storage fields without loading large values into memory."""
+        if type(self).fetch in (Disk.fetch, JSONDisk.fetch):
+            if record.mode == MODE_RAW:
+                valid = record.filename is None
+            elif record.mode in (MODE_BINARY, MODE_TEXT):
+                valid = record.filename is not None and record.value is None
+            elif record.mode == MODE_MSGPACK:
+                valid = (
+                    isinstance(record.value, bytes)
+                    if record.filename is None
+                    else record.value is None
+                )
+            else:
+                valid = False
+            if not valid:
+                raise ValueError('invalid fields for storage mode %r' % (record.mode,))
+
+        if record.filename is None:
+            return 0
+        info = os.stat(self._path(record.filename))
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('offloaded value must be a regular file')
+        return info.st_size
 
     def filename(self, key=UNKNOWN, value=UNKNOWN):
         """Return filename and full-path tuple for file storage.

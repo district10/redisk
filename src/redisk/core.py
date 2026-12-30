@@ -663,9 +663,7 @@ class Cache:
                 raise ValueError('invalid expiry time')
             if not isinstance(record.size, int) or record.size < 0:
                 raise ValueError('invalid size')
-            size = 0
-            if record.filename is not None:
-                size = op.getsize(self._disk._path(record.filename))
+            size = self._disk._check_size(record)
         except (ValueError, TypeError, OSError) as exc:
             if isinstance(exc, OSError) and exc.errno not in (
                 None, errno.ENOENT, errno.ENOTDIR
