@@ -246,7 +246,10 @@ class Cache:
     def _rkey(self, key):
         """Compute the Redis key for a Python cache key."""
         db_key, raw = self._disk.put(key)
-        return self._key_prefix + _encode_key(db_key, raw)
+        rkey = self._key_prefix + _encode_key(db_key, raw)
+        if rkey in (self._meta_key, self._index_key, self._files_key):
+            raise ValueError('cache key conflicts with a Redis bookkeeping key')
+        return rkey
 
     def _ttl_ms(self, expire):
         """Use the same positive millisecond TTL for Redis and the record."""

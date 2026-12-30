@@ -50,3 +50,24 @@ def test_index_cannot_target_another_namespace(cache, redis_client):
     assert other['neighbor'] == 1
     assert other.check() == []
     assert len(cache) == 0
+
+
+@pytest.mark.parametrize('reserved', ['meta', 'index', 'files'])
+def test_direct_keys_cannot_overwrite_bookkeeping_keys(
+    redis_client, tmp_path, cache_prefix, reserved
+):
+    cache = Cache(
+        redis_client, tmp_path, prefix=cache_prefix + 'store',
+        cache_key_prefix=cache_prefix,
+    )
+    cache['safe'] = b'x' * cache.disk_min_file_size
+    # The string key tag is 's', so these keys would encode to 'store:...'.
+    key = 'tore:' + reserved
+    with pytest.raises(ValueError, match='bookkeeping'):
+        cache[key] = 7
+    with pytest.raises(ValueError, match='bookkeeping'):
+        cache.delete(key)
+    with pytest.raises(ValueError, match='bookkeeping'):
+        cache.get(key)
+    assert cache.check() == []
+    assert list(cache) == ['safe']
