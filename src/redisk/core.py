@@ -272,6 +272,22 @@ class Cache:
             if self._is_entry_key(rkey):
                 yield rkey
 
+    def _maintenance_records(self, *, include_index=False):
+        """Finish SCAN before mutating the keyspace and ignore duplicates.
+
+        Snapshot only keys, not their potentially large values. Include
+        indexed keys for jobs that also reclaim expired entries.
+        """
+        keys = dict.fromkeys(self._scan_keys())
+        if include_index:
+            for rkey in self._redis.zrange(self._index_key, 0, -1):
+                if self._is_entry_key(rkey):
+                    keys[rkey] = None
+                else:
+                    self._redis.zrem(self._index_key, rkey)
+        for rkey in keys:
+            yield rkey, self._get_record(rkey)
+
     @staticmethod
     def _pack(record):
         return _dumps(list(record))
@@ -345,12 +361,19 @@ class Cache:
         # published file. check(fix=True) can reconcile the index and totals.
         if old is not None and old.filename is not None:
             self._disk.remove(old.filename)
-        self._redis.zadd(self._index_key, {rkey: now})
-        if old is None:
+        # A TTL-expired key can still occupy a slot in the index.
+        if self._redis.zadd(self._index_key, {rkey: now}):
             self._meta_incr('count')
         self._meta_incr('size', size if old is None else size - old.size)
         self._cull()
         return True
+
+    def _unindex(self, rkey):
+        """Adjust the count once, even when two callers purge a stale key."""
+        if self._redis.zrem(self._index_key, rkey):
+            self._meta_incr('count', -1)
+            return True
+        return False
 
     def _delete_record(self, rkey, record):
         """Delete Redis key, index member, counters, and value file."""
@@ -358,8 +381,7 @@ class Cache:
             return False
 
         try:
-            self._redis.zrem(self._index_key, rkey)
-            self._meta_incr('count', -1)
+            self._unindex(rkey)
             if record.size:
                 self._meta_incr('size', -record.size)
         finally:
@@ -427,19 +449,14 @@ class Cache:
                 break
 
             for rkey in members:
-                self._redis.zrem(self._index_key, rkey)
                 if not self._is_entry_key(rkey):
+                    self._redis.zrem(self._index_key, rkey)
                     continue
-                data = self._redis.get(rkey)
-
-                if data is None:
-                    # Key expired via Redis TTL; clean the stale index
-                    # member and reconcile the count counter.
-                    self._meta_incr('count', -1)
-                    continue
-
-                self._delete_record(rkey, self._unpack(data))
-                count += 1
+                record = self._get_record(rkey)
+                if record is None:
+                    self._unindex(rkey)
+                else:
+                    count += self._delete_record(rkey, record)
 
         return count
 
@@ -740,13 +757,9 @@ class Cache:
             count = 0
             size = 0
 
-            for rkey in self._scan_keys():
-                data = self._redis.get(rkey)
-
-                if data is None:
+            for rkey, record in self._maintenance_records():
+                if record is None:
                     continue
-
-                record = self._unpack(data)
 
                 if record.filename is not None:
                     try:
@@ -851,19 +864,9 @@ class Cache:
 
         """
         count = 0
-
-        for rkey in self._scan_keys():
-            data = self._redis.get(rkey)
-
-            if data is None:
-                continue
-
-            record = self._unpack(data)
-
-            if record.tag == tag:
-                self._delete_record(rkey, record)
-                count += 1
-
+        for rkey, record in self._maintenance_records():
+            if record is not None and record.tag == tag:
+                count += self._delete_record(rkey, record)
         return count
 
     def expire(self, now=None):
@@ -882,29 +885,11 @@ class Cache:
             now = time.time()
 
         count = 0
-
-        for rkey in self._scan_keys():
-            data = self._redis.get(rkey)
-
-            if data is None:
-                continue
-
-            record = self._unpack(data)
-
-            if record.expire_time is not None and record.expire_time < now:
-                self._delete_record(rkey, record)
-                count += 1
-
-        # Purge index members whose key expired via Redis TTL.
-
-        for member in self._redis.zrange(self._index_key, 0, -1):
-            if not self._is_entry_key(member):
-                self._redis.zrem(self._index_key, member)
-            elif not self._redis.exists(member):
-                self._redis.zrem(self._index_key, member)
-                self._meta_incr('count', -1)
-                count += 1
-
+        for rkey, record in self._maintenance_records(include_index=True):
+            if record is None:
+                count += self._unindex(rkey)
+            elif record.expire_time is not None and record.expire_time <= now:
+                count += self._delete_record(rkey, record)
         return count
 
     def cull(self):
@@ -947,25 +932,11 @@ class Cache:
 
         """
         count = 0
-
-        for rkey in self._scan_keys():
-            data = self._redis.get(rkey)
-
-            if data is not None:
-                record = self._unpack(data)
-
-                if record.filename is not None:
-                    self._disk.remove(record.filename)
-
-                count += 1
-
-            self._redis.delete(rkey)
-            self._redis.zrem(self._index_key, rkey)
-
-        self._redis.hset(
-            self._meta_key, mapping={'count': 0, 'size': 0}
-        )
-
+        for rkey, record in self._maintenance_records(include_index=True):
+            if record is None:
+                self._unindex(rkey)
+            else:
+                count += self._delete_record(rkey, record)
         return count
 
     def iterkeys(self):
