@@ -66,6 +66,10 @@ The constructor takes these main parameters:
 | `cache_key_prefix` | Explicit prefix for cache entry keys (default `{prefix}:cache:`)|
 | `default_ttl`      | Default TTL in seconds when `expire` is not given (default 7 d)|
 
+Use distinct, non-overlapping entry prefixes and a separate `prefix` for
+each cache sharing a server. An explicit `cache_key_prefix` must be a
+non-empty string or bytes. Glob characters in prefixes are literal.
+
 Additional keyword arguments mirror diskcache's settings: `statistics`,
 `eviction_policy`, `cull_limit`, `disk_min_file_size` (default 32 KiB), and
 `disk_pickle_protocol`.

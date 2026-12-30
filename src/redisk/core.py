@@ -23,6 +23,7 @@ import io
 import json
 import os
 import os.path as op
+import re
 import tempfile
 import time
 import warnings
@@ -503,6 +504,13 @@ class Cache:
         except (TypeError, AssertionError):
             raise ValueError('disk must subclass redisk.Disk') from None
 
+        if cache_key_prefix is None:
+            cache_key_prefix = prefix + ':cache:'
+        if isinstance(cache_key_prefix, str):
+            cache_key_prefix = cache_key_prefix.encode('utf-8')
+        if not isinstance(cache_key_prefix, bytes) or not cache_key_prefix:
+            raise ValueError('cache_key_prefix must be a non-empty str or bytes')
+
         if offload_folder is None:
             offload_folder = tempfile.mkdtemp(prefix='redisk-')
         directory = str(offload_folder)
@@ -536,16 +544,11 @@ class Cache:
             self._owns_redis = False
 
         self._prefix = prefix
-        if cache_key_prefix is not None:
-            self._key_prefix = (
-                cache_key_prefix.encode('utf-8')
-                if isinstance(cache_key_prefix, str)
-                else cache_key_prefix
-            )
-        else:
-            self._key_prefix = prefix.encode('utf-8') + b':cache:'
-        self._meta_key = prefix + ':meta'
-        self._index_key = prefix + ':index'
+        self._key_prefix = cache_key_prefix
+        # Redis SCAN MATCH uses glob syntax, including backslash escapes.
+        self._key_pattern = re.sub(rb'([*?\[\]\\])', rb'\\\1', cache_key_prefix) + b'*'
+        self._meta_key = (prefix + ':meta').encode('utf-8')
+        self._index_key = (prefix + ':index').encode('utf-8')
 
         if default_ttl is None:
             self._default_ttl = MAX_TTL_SECS
@@ -622,6 +625,19 @@ class Cache:
         """Compute the Redis key for a Python cache key."""
         db_key, raw = self._disk.put(key)
         return self._key_prefix + _encode_key(db_key, raw)
+
+    def _is_entry_key(self, rkey):
+        """Do not trust a glob match or a stale index member on its own."""
+        return (
+            rkey.startswith(self._key_prefix)
+            and rkey not in (self._meta_key, self._index_key)
+            and rkey.startswith((b'b', b's', b'i', b'f', b'm'), len(self._key_prefix))
+        )
+
+    def _scan_keys(self):
+        for rkey in self._redis.scan_iter(match=self._key_pattern, count=100):
+            if self._is_entry_key(rkey):
+                yield rkey
 
     @staticmethod
     def _pack(record):
@@ -745,6 +761,8 @@ class Cache:
 
             for rkey in members:
                 self._redis.zrem(self._index_key, rkey)
+                if not self._is_entry_key(rkey):
+                    continue
                 data = self._redis.get(rkey)
 
                 if data is None:
@@ -1175,9 +1193,7 @@ class Cache:
             count = 0
             size = 0
 
-            for rkey in self._redis.scan_iter(
-                match=self._key_prefix + b'*', count=100
-            ):
+            for rkey in self._scan_keys():
                 data = self._redis.get(rkey)
 
                 if data is None:
@@ -1266,7 +1282,7 @@ class Cache:
             # Check the store-time index for stale members.
 
             for member in self._redis.zrange(self._index_key, 0, -1):
-                if not self._redis.exists(member):
+                if not self._is_entry_key(member) or not self._redis.exists(member):
                     warnings.warn('stale index member: %r' % member)
 
                     if fix:
@@ -1286,9 +1302,7 @@ class Cache:
         """
         count = 0
 
-        for rkey in self._redis.scan_iter(
-            match=self._key_prefix + b'*', count=100
-        ):
+        for rkey in self._scan_keys():
             data = self._redis.get(rkey)
 
             if data is None:
@@ -1319,9 +1333,7 @@ class Cache:
 
         count = 0
 
-        for rkey in self._redis.scan_iter(
-            match=self._key_prefix + b'*', count=100
-        ):
+        for rkey in self._scan_keys():
             data = self._redis.get(rkey)
 
             if data is None:
@@ -1336,7 +1348,9 @@ class Cache:
         # Purge index members whose key expired via Redis TTL.
 
         for member in self._redis.zrange(self._index_key, 0, -1):
-            if not self._redis.exists(member):
+            if not self._is_entry_key(member):
+                self._redis.zrem(self._index_key, member)
+            elif not self._redis.exists(member):
                 self._redis.zrem(self._index_key, member)
                 self._meta_incr('count', -1)
                 count += 1
@@ -1384,9 +1398,7 @@ class Cache:
         """
         count = 0
 
-        for rkey in self._redis.scan_iter(
-            match=self._key_prefix + b'*', count=100
-        ):
+        for rkey in self._scan_keys():
             data = self._redis.get(rkey)
 
             if data is not None:
@@ -1415,9 +1427,7 @@ class Cache:
         :return: iterator of cache keys
 
         """
-        for rkey in self._redis.scan_iter(
-            match=self._key_prefix + b'*', count=100
-        ):
+        for rkey in self._scan_keys():
             encoded = rkey[len(self._key_prefix) :]
             db_key, raw = _decode_key(encoded)
             yield self._disk.get(db_key, raw)
