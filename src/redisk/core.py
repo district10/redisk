@@ -23,6 +23,7 @@ import tempfile
 import time
 import warnings
 from collections import namedtuple
+from contextlib import suppress
 
 import redis
 
@@ -286,16 +287,70 @@ class Cache:
         value = self._redis.hget(self._meta_key, field)
         return 0 if value is None else int(value)
 
-    def _effective_expire(self, expire):
-        """Effective TTL in seconds: default_ttl by default, clamped to MAX_TTL_SECS."""
-        if expire is None:
-            return self._default_ttl
-        return min(expire, MAX_TTL_SECS)
+    def _ttl_ms(self, expire):
+        """Use the same positive millisecond TTL for Redis and the record."""
+        seconds = self._default_ttl if expire is None else min(expire, MAX_TTL_SECS)
+        return max(1, int(seconds * 1000))
 
-    @staticmethod
-    def _set_kwargs(expire):
-        """Redis SET keyword arguments for the given expiry in seconds."""
-        return {'px': max(1, int(expire * 1000))}
+    def _remaining_ttl_ms(self, rkey):
+        """Return None for a vanished key. Bound legacy persistent entries."""
+        ttl = self._redis.pttl(rkey)
+        if ttl == -2:
+            return None
+        if ttl == -1:
+            return self._ttl_ms(None)
+        return max(1, min(ttl, MAX_TTL_SECS * 1000))
+
+    def _get_record(self, rkey):
+        data = self._redis.get(rkey)
+        return self._unpack(data) if data is not None else None
+
+    def _store(self, key, rkey, value, ttl, *, read=False, tag=None, old=None, nx=False):
+        """Publish a value, retaining its file only if SET takes ownership.
+
+        A missing ttl means update an existing counter with its remaining
+        lifetime. Check that lifetime after any slow file I/O and use XX
+        so a key that expired in the meantime cannot be revived.
+        """
+        size, mode, filename, db_value = self._disk.store(value, read, key=key)
+        published = False
+        try:
+            update = ttl is None
+            if update:
+                ttl = self._remaining_ttl_ms(rkey)
+                if ttl is None:
+                    return False
+
+            now = time.time()
+            record = _Record(now, now + ttl / 1000, tag, size, mode, filename, db_value)
+            data = self._pack(record)
+            try:
+                published = self._redis.set(rkey, data, px=ttl, nx=nx, xx=update)
+            except (redis.ConnectionError, redis.TimeoutError):
+                # A lost reply is ambiguous. If Redis is still unavailable,
+                # leave a possible orphan for check() rather than break a hit.
+                if filename is not None:
+                    published = True
+                    with suppress(redis.RedisError):
+                        published = self._redis.get(rkey) == data
+                raise
+        finally:
+            if not published and filename is not None:
+                self._disk.remove(filename)
+
+        if not published:
+            return False
+
+        # After SET succeeds, bookkeeping failures must never remove the
+        # published file. check(fix=True) can reconcile the index and totals.
+        if old is not None and old.filename is not None:
+            self._disk.remove(old.filename)
+        self._redis.zadd(self._index_key, {rkey: now})
+        if old is None:
+            self._meta_incr('count')
+        self._meta_incr('size', size if old is None else size - old.size)
+        self._cull()
+        return True
 
     def _delete_record(self, rkey, record):
         """Delete Redis key, index member, counters, and value file."""
@@ -321,37 +376,11 @@ class Cache:
         :return: True if item was set
 
         """
-        now = time.time()
         rkey = self._rkey(key)
-        expire = self._effective_expire(expire)
-        expire_time = now + expire
-        size, mode, filename, db_value = self._disk.store(value, read, key=key)
-        record = self._pack(
-            _Record(now, expire_time, tag, size, mode, filename, db_value)
+        return self._store(
+            key, rkey, value, self._ttl_ms(expire),
+            read=read, tag=tag, old=self._get_record(rkey),
         )
-
-        try:
-            old_data = self._redis.get(rkey)
-            self._redis.set(rkey, record, **self._set_kwargs(expire))
-            self._redis.zadd(self._index_key, {rkey: now})
-        except BaseException:
-            # Do not leak the freshly written value file on failure.
-            if filename is not None:
-                self._disk.remove(filename)
-            raise
-
-        if old_data is None:
-            self._meta_incr('count', 1)
-            self._meta_incr('size', size)
-        else:
-            old = self._unpack(old_data)
-            self._meta_incr('size', size - old.size)
-            if old.filename is not None:
-                self._disk.remove(old.filename)
-
-        self._cull(now)
-
-        return True
 
     def __setitem__(self, key, value):
         """Set corresponding `value` for `key` in cache.
@@ -362,7 +391,7 @@ class Cache:
         """
         self.set(key, value)
 
-    def _cull(self, now):
+    def _cull(self):
         """Evict oldest items when over the size limit (called on writes)."""
         cull_limit = self.cull_limit
 
@@ -417,26 +446,17 @@ class Cache:
         :return: True if key was touched
 
         """
-        now = time.time()
         rkey = self._rkey(key)
-        data = self._redis.get(rkey)
-
-        if data is None:
+        record = self._get_record(rkey)
+        if record is None:
             return False
-
-        record = self._unpack(data)
-
         if expire is not None and expire <= 0:
-            # Consistent with diskcache semantics, an immediate expiry.
             self._delete_record(rkey, record)
             return True
 
-        expire = self._effective_expire(expire)
-        expire_time = now + expire
-        record = record._replace(expire_time=expire_time)
-        self._redis.set(rkey, self._pack(record), **self._set_kwargs(expire))
-
-        return True
+        ttl = self._ttl_ms(expire)
+        record = record._replace(expire_time=time.time() + ttl / 1000)
+        return bool(self._redis.set(rkey, self._pack(record), px=ttl, xx=True))
 
     def add(self, key, value, expire=None, read=False, tag=None):
         """Add `key` and `value` item to cache.
@@ -452,44 +472,16 @@ class Cache:
         :param key: key for item
         :param value: value for item
         :param float expire: seconds until the key expires
-            (default None, MAX_TTL_SECS; clamped to MAX_TTL_SECS)
+            (default None, uses the cache default, capped at MAX_TTL_SECS)
         :param bool read: read value as bytes from file (default False)
         :param tag: value to associate with key (default None)
         :return: True if item was added
 
         """
-        now = time.time()
-        rkey = self._rkey(key)
-        expire = self._effective_expire(expire)
-        expire_time = now + expire
-        size, mode, filename, db_value = self._disk.store(value, read, key=key)
-        record = self._pack(
-            _Record(now, expire_time, tag, size, mode, filename, db_value)
+        return self._store(
+            key, self._rkey(key), value, self._ttl_ms(expire),
+            read=read, tag=tag, nx=True,
         )
-
-        kwargs = self._set_kwargs(expire)
-        kwargs['nx'] = True
-
-        try:
-            added = self._redis.set(rkey, record, **kwargs)
-        except BaseException:
-            if filename is not None:
-                self._disk.remove(filename)
-            raise
-
-        if not added:
-            # Key already present; discard the freshly written value file.
-            if filename is not None:
-                self._disk.remove(filename)
-            return False
-
-        self._redis.zadd(self._index_key, {rkey: now})
-        self._meta_incr('count', 1)
-        self._meta_incr('size', size)
-
-        self._cull(now)
-
-        return True
 
     def incr(self, key, delta=1, default=0):
         """Increment value by delta for item with key.
@@ -508,48 +500,17 @@ class Cache:
         :raises KeyError: if key is not found and default is None
 
         """
-        now = time.time()
         rkey = self._rkey(key)
-        data = self._redis.get(rkey)
+        old = self._get_record(rkey)
+        if old is not None:
+            value = self._disk.fetch(old.mode, old.filename, old.value, False) + delta
+            if self._store(key, rkey, value, None, tag=old.tag, old=old):
+                return value
 
-        if data is None:
-            if default is None:
-                raise KeyError(key)
-
-            value = default + delta
-            size, mode, filename, db_value = self._disk.store(
-                value, False, key=key
-            )
-            record = self._pack(
-                _Record(
-                    now, now + self._default_ttl, None, size, mode, filename, db_value
-                )
-            )
-            self._redis.set(rkey, record, px=self._default_ttl * 1000)
-            self._redis.zadd(self._index_key, {rkey: now})
-            self._meta_incr('count', 1)
-            self._meta_incr('size', size)
-            self._cull(now)
-            return value
-
-        old = self._unpack(data)
-        pttl = self._redis.pttl(rkey)
-
-        value = self._disk.fetch(old.mode, old.filename, old.value, False)
-        value += delta
-
-        size, mode, filename, db_value = self._disk.store(value, False, key=key)
-        expire_time = None if pttl <= 0 else now + pttl / 1000.0
-        record = _Record(now, expire_time, old.tag, size, mode, filename, db_value)
-
-        kwargs = {'px': pttl} if pttl > 0 else {}
-        self._redis.set(rkey, self._pack(record), **kwargs)
-        self._redis.zadd(self._index_key, {rkey: now})
-        self._meta_incr('size', size - old.size)
-
-        if old.filename is not None:
-            self._disk.remove(old.filename)
-
+        if default is None:
+            raise KeyError(key)
+        value = default + delta
+        self._store(key, rkey, value, self._ttl_ms(None))
         return value
 
     def decr(self, key, delta=1, default=0):
@@ -772,7 +733,7 @@ class Cache:
         :param str name: name given for callable (default None, automatic)
         :param bool typed: cache different types separately (default False)
         :param float expire: seconds until arguments expire
-            (default None, MAX_TTL_SECS; clamped to MAX_TTL_SECS)
+            (default None, uses the cache default, capped at MAX_TTL_SECS)
         :param str tag: text to associate with arguments (default None)
         :param set ignore: positional or keyword args to ignore (default ())
         :return: callable decorator
@@ -852,12 +813,16 @@ class Cache:
                             warnings.warn(message % args)
 
                             if fix:
-                                pttl = self._redis.pttl(rkey)
-                                record = record._replace(size=real_size)
-                                kwargs = {'px': pttl} if pttl > 0 else {}
-                                self._redis.set(
-                                    rkey, self._pack(record), **kwargs
+                                ttl = self._remaining_ttl_ms(rkey)
+                                if ttl is None:
+                                    continue
+                                record = record._replace(
+                                    size=real_size, expire_time=time.time() + ttl / 1000
                                 )
+                                if not self._redis.set(
+                                    rkey, self._pack(record), px=ttl, xx=True
+                                ):
+                                    continue
 
                         filenames.add(full_path)
 

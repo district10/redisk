@@ -1,0 +1,154 @@
+"""A file belongs to a Redis entry once its SET succeeds."""
+
+from pathlib import Path
+
+import pytest
+import redis
+
+from redisk import Cache, JSONDisk, MAX_TTL_SECS
+
+
+@pytest.mark.parametrize('method', ['set', 'add'])
+def test_unencodable_tag_leaves_no_file(cache, method):
+    with pytest.raises(TypeError):
+        getattr(cache, method)('key', b'x' * cache.disk_min_file_size, tag=object())
+    assert not list(Path(cache.directory).iterdir())
+    assert cache.check() == []
+
+
+@pytest.mark.parametrize('method', ['set', 'add', 'incr'])
+def test_set_failure_discards_only_the_new_file(
+    redis_client, tmp_path, cache_prefix, monkeypatch, method
+):
+    cache = Cache(
+        redis_client, tmp_path, prefix=cache_prefix, disk=JSONDisk, disk_min_file_size=0
+    )
+    if method != 'add':
+        cache['key'] = 41
+
+    def reject(*args, **kwargs):
+        raise redis.ResponseError('write rejected')
+
+    monkeypatch.setattr(redis_client, 'set', reject)
+    with pytest.raises(redis.ResponseError, match='write rejected'):
+        getattr(cache, method)('key', 1)
+    assert cache.get('key') == (None if method == 'add' else 41)
+    assert cache.check() == []
+
+
+def test_index_failure_keeps_published_file(cache, redis_client):
+    old = b'a' * cache.disk_min_file_size
+    new = b'b' * cache.disk_min_file_size
+    cache['key'] = old
+    # A server-side type error leaves SET successful and ZADD rejected.
+    redis_client.set(cache._index_key, b'invalid index')
+    with pytest.raises(redis.ResponseError):
+        cache['key'] = new
+    assert cache['key'] == new
+    assert len(list(Path(cache.directory).rglob('*.val'))) == 1
+
+
+def test_lost_set_reply_keeps_published_file(cache, redis_client, monkeypatch):
+    original = redis_client.set
+
+    def lose_reply(*args, **kwargs):
+        original(*args, **kwargs)
+        raise redis.TimeoutError('lost reply')
+
+    monkeypatch.setattr(redis_client, 'set', lose_reply)
+    data = b'x' * cache.disk_min_file_size
+    with pytest.raises(redis.TimeoutError, match='lost reply'):
+        cache.set('key', data)
+    assert cache['key'] == data
+
+
+@pytest.mark.parametrize('method', ['set', 'add', 'incr', 'decr'])
+def test_fractional_default_ttl(redis_client, tmp_path, cache_prefix, method):
+    cache = Cache(redis_client, tmp_path, prefix=cache_prefix, default_ttl=12.5)
+    getattr(cache, method)('key', 1)
+    ttl = redis_client.pttl(cache._rkey('key'))
+    assert 11500 <= ttl <= 12500
+    assert cache.touch('key', expire=120)
+    assert cache.touch('key')
+    assert 11500 <= redis_client.pttl(cache._rkey('key')) <= 12500
+
+
+def test_incr_preserves_remaining_ttl_and_tag(cache, redis_client):
+    cache.set('key', 2, expire=10.5, tag='number')
+    before = redis_client.pttl(cache._rkey('key'))
+    assert cache.incr('key') == 3
+    assert 0 < redis_client.pttl(cache._rkey('key')) <= before
+    assert cache.get('key', tag=True) == (3, 'number')
+
+
+def test_incr_gives_persistent_records_a_bounded_ttl(cache, redis_client):
+    cache['key'] = 1
+    rkey = cache._rkey('key')
+    redis_client.persist(rkey)
+    assert cache.incr('key') == 2
+    assert 0 < redis_client.pttl(rkey) <= MAX_TTL_SECS * 1000
+
+
+@pytest.mark.parametrize('default', [None, 20])
+def test_incr_expiry_between_get_and_pttl(cache, redis_client, monkeypatch, default):
+    cache['key'] = 1
+
+    def expire(rkey):
+        redis_client.delete(rkey)
+        return -2
+
+    with monkeypatch.context() as patch:
+        patch.setattr(redis_client, 'pttl', expire)
+        if default is None:
+            with pytest.raises(KeyError):
+                cache.incr('key', default=default)
+            assert 'key' not in cache
+            return
+        assert cache.incr('key', default=default) == 21
+    assert redis_client.pttl(cache._rkey('key')) > 0
+
+
+def test_touch_does_not_recreate_a_vanished_key(cache, redis_client, monkeypatch):
+    cache['key'] = 1
+    original = redis_client.set
+
+    def expire_then_set(rkey, *args, **kwargs):
+        redis_client.delete(rkey)
+        return original(rkey, *args, **kwargs)
+
+    monkeypatch.setattr(redis_client, 'set', expire_then_set)
+    assert not cache.touch('key')
+    assert 'key' not in cache
+
+
+@pytest.mark.parametrize('remaining', [-2, -1, 0])
+def test_size_repair_never_writes_without_ttl(cache, redis_client, monkeypatch, remaining):
+    cache['key'] = b'x' * cache.disk_min_file_size
+    with cache.read('key') as reader:
+        path = Path(reader.name)
+    path.write_bytes(b'changed')
+    rkey = cache._rkey('key')
+
+    def remaining_ttl(key):
+        if remaining == -2:
+            redis_client.delete(key)
+        return remaining
+
+    with monkeypatch.context() as patch:
+        patch.setattr(redis_client, 'pttl', remaining_ttl)
+        assert cache.check(fix=True)
+    ttl = redis_client.pttl(rkey)
+    assert ttl == -2 or 0 <= ttl <= MAX_TTL_SECS * 1000
+    if remaining == -2:
+        assert ttl == -2
+    if remaining == -1:
+        assert ttl > 0
+
+
+def test_default_ttl_cap(redis_client, tmp_path, cache_prefix):
+    cache = Cache(
+        redis_client, tmp_path, prefix=cache_prefix, default_ttl=MAX_TTL_SECS * 2
+    )
+    assert cache.default_ttl == MAX_TTL_SECS
+    cache.incr('key')
+    assert 0 < redis_client.pttl(cache._rkey('key')) <= MAX_TTL_SECS * 1000
