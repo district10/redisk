@@ -202,3 +202,27 @@ def test_bulk_expiry_and_eviction_release_only_matching_files(cache, redis_clien
     assert cache.clear() == len(kept)
     assert cache.volume() == 0
     assert cache.check() == []
+
+
+def test_reclaim_newer_expired_file_before_evicting_older_live_file(cache, redis_client):
+    blob = b'x' * cache.disk_min_file_size
+    cache.size_limit = 2 * len(blob)
+    cache['old'] = blob
+    cache['expired'] = blob
+    redis_client.delete(cache._rkey('expired'))
+    cache['new'] = blob
+    assert set(cache) == {'old', 'new'}
+    assert cache.volume() == 2 * len(blob)
+    assert cache.check() == []
+
+
+def test_eviction_spans_multiple_pages_and_stops_at_the_limit(cache):
+    cache.disk.min_file_size = 10
+    cache.cull_limit = 0
+    cache.size_limit = 40
+    for key in range(227):
+        cache[key] = key if key % 2 else b'x' * 10
+    assert cache.cull() == 110
+    assert set(cache) == set(range(1, 227, 2)) | {220, 222, 224, 226}
+    assert cache.volume() == 40
+    assert cache.check() == []

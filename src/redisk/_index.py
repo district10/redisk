@@ -214,28 +214,48 @@ class Index:
         excess = self.counter('size') - size_limit
         count = offset = 0
         while excess > 0:
-            members = self._redis.zrange(self.index_key, offset, offset + _BATCH_SIZE - 1)
+            members = self._redis.zrange(
+                self.index_key, offset, offset + _BATCH_SIZE - 1
+            )
             if not members:
                 break
+            keys = []
             for rkey in members:
-                if not self._is_entry_key(rkey):
+                if self._is_entry_key(rkey):
+                    keys.append(rkey)
+                else:
                     self._redis.zrem(self.index_key, rkey)
+
+            # Reclaim expired entries in this page before choosing any live
+            # victims. Only retained slots advance the sorted-set offset.
+            stale = []
+            candidates = {}
+            for rkey, data, _ in self._read_many(keys):
+                if data is None:
+                    stale.append(rkey)
                     continue
-                record = self.get_record(rkey)
-                if record is None:
-                    _, freed = self._purge_stale([rkey])
-                    excess -= freed
-                    if excess <= 0:
-                        return count
-                elif not record.size:
-                    # Inline entries cannot release disk space. Only retained
-                    # members advance the offset in the shrinking sorted set.
+                record = Record.unpack(data)
+                if record.size:
+                    candidates[rkey] = record
+                else:
                     offset += 1
-                elif self.delete(rkey, record):
-                    count += 1
-                    excess -= record.size
-                    if excess <= 0 or count == limit:
-                        return count
+
+            _, freed = self._purge_stale(stale)
+            excess -= freed
+            victims = {}
+            for rkey, record in candidates.items():
+                if excess <= 0 or count + len(victims) == limit:
+                    break
+                victims[rkey] = record
+                excess -= record.size
+
+            removed = self._delete_records(victims)
+            count += removed
+            if count == limit:
+                break
+            if removed != len(victims):
+                # A concurrent delete or expiry won. Re-read the budget.
+                excess = self.counter('size') - size_limit
         return count
 
     def check(self, check_record, fix):
