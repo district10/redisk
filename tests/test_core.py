@@ -204,7 +204,7 @@ def test_get_keyerror4(cache):
     cache.stats(enable=True)
     cache[0] = b'abcd' * 2**20
 
-    with mock.patch('redisk.core.open', func):
+    with mock.patch('redisk.disk.open', func):
         with pytest.raises((IOError, KeyError, OSError)):
             cache[0]
 
@@ -881,6 +881,6 @@ def test_cleanup_dirs(cache):
 
 def test_disk_write_os_error(cache):
     func = mock.Mock(side_effect=[OSError] * 10)
-    with mock.patch('redisk.core.open', func):
+    with mock.patch('redisk.disk.open', func):
         with pytest.raises(OSError):
             cache[0] = '\0' * 2**20
