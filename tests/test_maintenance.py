@@ -226,3 +226,24 @@ def test_eviction_spans_multiple_pages_and_stops_at_the_limit(cache):
     assert set(cache) == set(range(1, 227, 2)) | {220, 222, 224, 226}
     assert cache.volume() == 40
     assert cache.check() == []
+
+
+def test_repair_with_paged_index_and_offload_references(
+    cache, redis_client, monkeypatch
+):
+    monkeypatch.setattr('redisk._index._INDEX_PAGE_SIZE', 5)
+    cache.disk.min_file_size = 1
+    keys = [b'\0*' + bytes([i]) for i in range(23)]
+    for key in keys:
+        cache[key] = b'file'
+    assert cache.check() == []
+
+    redis_client.zrem(cache._index_key, cache._rkey(keys[0]))
+    redis_client.zadd(cache._index_key, {b'foreign': 0})
+    redis_client.delete(cache._rkey(keys[-1]))
+    assert cache.check(fix=True)
+    assert cache.check() == []
+    assert set(cache) == set(keys[:-1])
+    assert cache.volume() == 22 * len(b'file')
+    assert cache.clear() == 22
+    assert cache.check() == []

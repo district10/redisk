@@ -9,6 +9,7 @@ import redis
 from ._codec import Record, _dumps, _loads
 
 _BATCH_SIZE = 100
+_INDEX_PAGE_SIZE = 1000
 
 
 def _batches(items):
@@ -43,6 +44,18 @@ class Index:
             if self._is_entry_key(rkey):
                 yield rkey
 
+    def _members(self, *, withscores=False):
+        """Read bounded pages before making changes to the sorted set."""
+        start = 0
+        while True:
+            page = self._redis.zrange(
+                self.index_key, start, start + _INDEX_PAGE_SIZE - 1, withscores=withscores
+            )
+            yield from page
+            if len(page) < _INDEX_PAGE_SIZE:
+                break
+            start += len(page)
+
     def _maintenance_records(self, *, include_index=False):
         """Finish SCAN before mutating the keyspace and ignore duplicates.
 
@@ -51,11 +64,14 @@ class Index:
         """
         keys = dict.fromkeys(self.scan_keys())
         if include_index:
-            for rkey in self._redis.zrange(self.index_key, 0, -1):
+            invalid = []
+            for rkey in self._members():
                 if self._is_entry_key(rkey):
                     keys[rkey] = None
                 else:
-                    self._redis.zrem(self.index_key, rkey)
+                    invalid.append(rkey)
+            for batch in _batches(invalid):
+                self._redis.zrem(self.index_key, *batch)
         for rkey, data, _ in self._read_many(keys):
             yield rkey, Record.unpack(data) if data is not None else None
 
@@ -282,7 +298,9 @@ class Index:
         """Rebuild a wrong-type bookkeeping key only on explicit repair."""
         try:
             if key == self.index_key:
-                return dict(self._redis.zrange(key, 0, -1, withscores=True))
+                return dict(self._members(withscores=True))
+            if key == self.files_key:
+                return dict(self._redis.hscan_iter(key, count=_INDEX_PAGE_SIZE))
             return self._redis.hgetall(key)
         except redis.ResponseError as exc:
             if 'WRONGTYPE' not in str(exc):
@@ -302,7 +320,11 @@ class Index:
             filenames = set()
             count = size = 0
 
-            keys = dict.fromkeys(self.scan_keys())
+            # Reuse the scores mapping as the deduplicated key snapshot.
+            # A None score marks a missing or already reconciled index slot.
+            for rkey in self.scan_keys():
+                scores.setdefault(rkey, None)
+            keys = filter(self._is_entry_key, scores)
             for rkey, data, ttl in self._read_many(keys, with_ttl=True):
                 record = check_record(rkey, data, ttl, fix)
                 if record is None:
@@ -310,10 +332,11 @@ class Index:
 
                 count += 1
                 size += record.size
-                if scores.pop(rkey, None) != record.store_time:
+                if scores[rkey] != record.store_time:
                     warnings.warn('wrong or missing index score: %r' % rkey)
                     if fix:
                         self._redis.zadd(self.index_key, {rkey: record.store_time})
+                scores[rkey] = None
                 if record.filename is not None:
                     filenames.add(record.filename)
                     expected = _dumps([record.filename, record.size])
@@ -322,7 +345,9 @@ class Index:
                         if fix:
                             self._redis.hset(self.files_key, rkey, expected)
 
-            for rkey in scores:
+            for rkey, score in scores.items():
+                if score is None:
+                    continue
                 warnings.warn('stale index member: %r' % rkey)
                 if fix:
                     self._redis.zrem(self.index_key, rkey)
