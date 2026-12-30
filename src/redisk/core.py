@@ -302,12 +302,18 @@ class Cache:
             try:
                 if nx or update:
                     published = self._redis.set(rkey, data, px=ttl, nx=nx, xx=update)
+                    if nx and not published and filename is not None:
+                        # A transparent retry after a lost SET NX reply sees
+                        # our own write as a conflict. File names are unique.
+                        current = self._index.get_record(rkey)
+                        published = current is not None and current.filename == filename
                 else:
                     previous = self._replace(rkey, data, ttl)
                     published = True
-                    if previous is not None:
-                        # A corrupt envelope can still have a valid reference
-                        # in the file hash, just like an expired entry.
+                    if previous is not None and previous != data:
+                        # SET GET can return our own write on retry. Recover
+                        # the predecessor from the index in that case or if
+                        # the old record is unreadable.
                         with suppress(ValueError, TypeError):
                             old = Record.unpack(previous)
             except (redis.ConnectionError, redis.TimeoutError):

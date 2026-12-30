@@ -81,37 +81,45 @@ class Index:
         data = self._redis.get(rkey)
         return Record.unpack(data) if data is not None else None
 
-    def _file_info(self, rkey):
-        """Look up an offload even after Redis has expired the entry."""
-        data = self._redis.hget(self.files_key, rkey)
-        return _loads(data) if data is not None else (None, 0)
-
     def store(self, rkey, record, old):
-        old_name, old_size = (old.filename, old.size) if old else (None, 0)
-        if old_name is not None:
+        """Account for a published entry, even after a retry or overlapping SET."""
+        old_name = old.filename if old is not None else None
+        if old_name is not None and old_name != record.filename:
             self._disk.remove(old_name)
 
-        if self._redis.zadd(self.index_key, {rkey: record.store_time}):
+        with self._redis.pipeline(transaction=False) as pipe:
+            pipe.zscore(self.index_key, rkey)
+            pipe.hget(self.files_key, rkey)
+            pipe.zadd(self.index_key, {rkey: record.store_time})
+            score, file_info, added = pipe.execute()
+
+        if added:
             self.increment('count')
-            # A previous SET might not have reached its indexing step yet.
-            old_size = 0
-        elif old is None:
-            # A TTL-expired entry still occupied the slot. Recover its file
-            # reference before publishing the replacement in the file hash.
-            old_name, old_size = self._file_info(rkey)
-            if old_name is not None:
-                current = self.get_record(rkey)
-                if current is not None and current.filename == old_name:
-                    # A later write has already published its file metadata.
-                    # Never mistake that file for an expired predecessor.
-                    self._redis.zadd(self.index_key, {rkey: current.store_time})
-                    return
-                self._disk.remove(old_name)
+        elif old is None or score != old.store_time:
+            # The index did not describe our predecessor. Distinguish an
+            # expired or replayed entry from a later writer that finished
+            # indexing before our SET reply arrived.
+            current = self.get_record(rkey)
+            if current is not None and (
+                current.store_time != record.store_time or current.filename != record.filename
+            ):
+                self._redis.zadd(self.index_key, {rkey: current.store_time})
+                return
+
+        # Only subtract bytes actually accounted for in the index. An
+        # overlapping SET may have replaced an unindexed intermediate file.
+        old_size = 0
+        if file_info is not None:
+            name, old_size = _loads(file_info)
+            if name not in (record.filename, old_name):
+                self._disk.remove(name)
+        elif old is not None and score == old.store_time:
+            old_size = old.size  # File written before the file hash existed.
 
         if record.filename is not None:
             data = _dumps([record.filename, record.size])
             self._redis.hset(self.files_key, rkey, data)
-        elif old_name is not None:
+        elif file_info is not None:
             self._redis.hdel(self.files_key, rkey)
         if record.size != old_size:
             self.increment('size', record.size - old_size)

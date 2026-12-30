@@ -217,3 +217,50 @@ def test_overwrite_recovers_file_info_from_a_damaged_envelope(cache, redis_clien
     assert cache['key'] == 'replaced'
     assert cache.volume() == 0
     assert cache.check() == []
+
+
+@pytest.mark.parametrize('method', ['set', 'add'])
+def test_replayed_set_does_not_unlink_the_committed_file(
+    cache, redis_client, monkeypatch, method
+):
+    if method == 'set':
+        cache['key'] = b'previous' * cache.disk_min_file_size
+    original = redis_client.set
+
+    def retry_after_lost_reply(*args, **kwargs):
+        original(*args, **kwargs)
+        return original(*args, **kwargs)
+
+    data = b'x' * cache.disk_min_file_size
+    monkeypatch.setattr(redis_client, 'set', retry_after_lost_reply)
+    assert getattr(cache, method)('key', data)
+    assert cache['key'] == data
+    assert cache.volume() == len(data)
+    assert cache.check() == []
+
+
+@pytest.mark.parametrize('initial', [b'initial file', b'i'])
+@pytest.mark.parametrize('first', [b'first file', b'f'])
+@pytest.mark.parametrize('second', [b'second file', b's'])
+def test_delayed_overwrite_keeps_the_latest_file_reference(
+    cache, redis_client, monkeypatch, initial, first, second
+):
+    cache.disk.min_file_size = 4
+    cache['key'] = initial
+    original = redis_client.set
+
+    def delayed_set(*args, **kwargs):
+        result = original(*args, **kwargs)
+        with monkeypatch.context() as patcher:
+            patcher.setattr(redis_client, 'set', original)
+            cache['key'] = second
+        return result
+
+    monkeypatch.setattr(redis_client, 'set', delayed_set)
+    cache['key'] = first
+    assert cache['key'] == second
+    assert cache.check() == []
+    redis_client.delete(cache._rkey('key'))
+    assert cache.expire() == 1
+    assert cache.volume() == 0
+    assert cache.check() == []
