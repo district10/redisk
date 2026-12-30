@@ -49,6 +49,7 @@ include = [
     "src/redisk",
     "tests",
     "benchmarks",
+    "Makefile",
     "README.md",
     "LICENSE",
     "NOTICE",
