@@ -662,6 +662,9 @@ class Cache:
                 raise
             warnings.warn('invalid cache record %r: %s' % (rkey, exc))
             if fix:
+                # A missing file can mean the entire root moved during
+                # SCAN. Confirm its identity before discarding the entry.
+                self._disk._check_directory()
                 self._redis.delete(rkey)
             return None
 
@@ -677,6 +680,7 @@ class Cache:
             warnings.warn('missing or invalid expiry for %r' % rkey)
 
         if fix and (invalid_ttl or record.size != size):
+            self._disk._check_directory()
             if ttl == -1:
                 # Preserve the original deadline when only the Redis TTL was lost.
                 remaining = None

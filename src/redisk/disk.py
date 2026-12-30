@@ -308,6 +308,7 @@ class Disk:
                     continue
                 warnings.warn('unknown file: %s' % path, UnknownFileWarning)
                 if fix:
+                    self._check_directory()
                     with cl.suppress(FileNotFoundError):
                         os.remove(path)
 
@@ -316,6 +317,7 @@ class Disk:
             if not (dirs or files):
                 warnings.warn('empty directory: %s' % directory, EmptyDirWarning)
             if fix and not os.listdir(directory):
+                self._check_directory()
                 os.rmdir(directory)
 
     def remove(self, file_path):

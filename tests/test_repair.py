@@ -237,3 +237,51 @@ def test_repair_propagates_per_command_permission_errors(
             cache.check(fix=True)
     assert cache['good'] == 1
     assert cache.check() == []
+
+
+@pytest.mark.parametrize('replace', [False, True])
+def test_root_move_during_scan_cannot_turn_live_files_into_missing_records(
+    cache, redis_client, tmp_path, monkeypatch, replace
+):
+    data = b'x' * cache.disk_min_file_size
+    cache['file'] = data
+    root = Path(cache.directory)
+    moved = tmp_path / 'moved'
+    scan = redis_client.scan_iter
+
+    def move_after_scan(**options):
+        yield from scan(**options)
+        root.rename(moved)
+        if replace:
+            root.mkdir()
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(redis_client, 'scan_iter', move_after_scan)
+        with pytest.raises(OSError):
+            cache.check(fix=True)
+    if replace:
+        root.rmdir()
+    moved.rename(root)
+    assert cache['file'] == data
+    assert cache.check() == []
+
+
+def test_root_replacement_during_directory_walk_preserves_other_files(
+    cache, tmp_path, monkeypatch
+):
+    root = Path(cache.directory)
+    (root / 'file').write_bytes(b'orphan')
+    moved = tmp_path / 'moved'
+
+    def replace_before_cleanup(directory, **kwargs):
+        root.rename(moved)
+        root.mkdir()
+        (root / 'file').write_bytes(b'unrelated')
+        yield directory, [], ['file']
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr('os.walk', replace_before_cleanup)
+        with pytest.raises(OSError):
+            cache.check(fix=True)
+    assert (root / 'file').read_bytes() == b'unrelated'
+    assert (moved / 'file').read_bytes() == b'orphan'
