@@ -5,6 +5,7 @@ import functools as ft
 import json
 import os
 import os.path as op
+import warnings
 import zlib
 
 from ._codec import _dumps, _loads
@@ -28,6 +29,14 @@ class Constant(tuple):
 
 ENOVAL = Constant('ENOVAL')
 UNKNOWN = Constant('UNKNOWN')
+
+
+class UnknownFileWarning(UserWarning):
+    """Warning used by Cache.check for unknown files."""
+
+
+class EmptyDirWarning(UserWarning):
+    """Warning used by Cache.check for empty directories."""
 
 
 class Disk:
@@ -218,6 +227,25 @@ class Disk:
         if path != op.abspath(full_path):
             raise OSError('inconsistent cache filename: %r' % filename)
         return filename, path
+
+    def _check_files(self, filenames, fix):
+        """Find orphans, pruning directories bottom-up without removing the root."""
+        for directory, dirs, files in os.walk(self._directory, topdown=False):
+            for name in files:
+                path = op.join(directory, name)
+                if op.relpath(path, self._directory) in filenames:
+                    continue
+                warnings.warn('unknown file: %s' % path, UnknownFileWarning)
+                if fix:
+                    with cl.suppress(FileNotFoundError):
+                        os.remove(path)
+
+            if directory == self._directory:
+                continue
+            if not (dirs or files):
+                warnings.warn('empty directory: %s' % directory, EmptyDirWarning)
+            if fix and not os.listdir(directory):
+                os.rmdir(directory)
 
     def remove(self, file_path):
         """Remove a file given by `file_path`.

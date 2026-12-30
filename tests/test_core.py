@@ -26,8 +26,6 @@ import pytest
 
 import redisk as dc
 
-pytestmark = pytest.mark.filterwarnings('ignore', category=dc.EmptyDirWarning)
-
 
 def test_init(cache):
     for key, value in dc.DEFAULT_SETTINGS.items():

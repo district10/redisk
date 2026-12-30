@@ -15,7 +15,9 @@ msgpack-serializable (None, bool, int, float, str, bytes, list, dict, and
 tuple, which is preserved via a msgpack extension type).
 """
 
+import errno
 import functools as ft
+import math
 import os
 import os.path as op
 import re
@@ -33,7 +35,9 @@ from .disk import ENOVAL, Disk
 # Preserve imports and pickles referring to the original redisk.core names.
 from .disk import UNKNOWN as UNKNOWN
 from .disk import Constant as Constant
+from .disk import EmptyDirWarning as EmptyDirWarning
 from .disk import JSONDisk as JSONDisk
+from .disk import UnknownFileWarning as UnknownFileWarning
 
 # Maximum time-to-live for cache entries, in seconds. Every entry must have
 # a TTL: when `expire` is not given, MAX_TTL_SECS is used, and larger values
@@ -63,14 +67,6 @@ _Record = namedtuple(
     '_Record',
     'store_time expire_time tag size mode filename value',
 )
-
-
-class UnknownFileWarning(UserWarning):
-    """Warning used by Cache.check for unknown files."""
-
-
-class EmptyDirWarning(UserWarning):
-    """Warning used by Cache.check for empty directories."""
 
 
 def args_to_key(base, args, kwargs, typed, ignore):
@@ -765,130 +761,116 @@ class Cache:
 
         return decorator
 
-    def check(self, fix=False):
-        """Check Redis records and file system consistency.
+    def _check_record(self, rkey, data, ttl, fix):
+        """Inspect one envelope and its file without fetching the value."""
+        if data is None or ttl == -2:
+            return None
 
-        Intended for use in testing and post-mortem error analysis. Also
-        reconciles the bookkeeping counters (count and size) and the
-        store-time index, which may drift when entries expire via Redis TTL
-        or a write fails midway.
-
-        :param bool fix: correct inconsistencies
-        :return: list of warnings
-
-        """
-        # pylint: disable=too-many-branches
-        with warnings.catch_warnings(record=True) as warns:
-            filenames = set()
-            files = self._redis.hgetall(self._files_key)
-            count = 0
+        try:
+            record = self._unpack(data)
+            if not math.isfinite(record.store_time):
+                raise ValueError('invalid store time')
+            if record.expire_time is not None and not math.isfinite(record.expire_time):
+                raise ValueError('invalid expiry time')
+            if not isinstance(record.size, int) or record.size < 0:
+                raise ValueError('invalid size')
             size = 0
+            if record.filename is not None:
+                size = op.getsize(self._disk._path(record.filename))
+        except (ValueError, TypeError, OSError) as exc:
+            if isinstance(exc, OSError) and exc.errno not in (
+                None, errno.ENOENT, errno.ENOTDIR
+            ):
+                # A transient filesystem error is not evidence of a bad entry.
+                raise
+            warnings.warn('invalid cache record %r: %s' % (rkey, exc))
+            if fix:
+                self._redis.delete(rkey)
+            return None
 
-            for rkey, record in self._maintenance_records():
+        if record.size != size:
+            warnings.warn('wrong file size for %r: %d != %d' % (rkey, size, record.size))
+
+        invalid_ttl = ttl == -1 or ttl > MAX_TTL_SECS * 1000 or record.expire_time is None
+        if invalid_ttl:
+            warnings.warn('missing or invalid expiry for %r' % rkey)
+
+        if fix and (invalid_ttl or record.size != size):
+            if ttl == -1:
+                # Preserve the original deadline when only the Redis TTL was lost.
+                remaining = None
+                if record.expire_time is not None:
+                    remaining = record.expire_time - time.time()
+                    if remaining <= 0:
+                        self._redis.delete(rkey)
+                        return None
+                ttl = self._ttl_ms(remaining)
+            else:
+                ttl = self._remaining_ttl_ms(rkey)
+                if ttl is None:
+                    return None
+
+            record = record._replace(size=size, expire_time=time.time() + ttl / 1000)
+            if not self._redis.set(rkey, self._pack(record), px=ttl, xx=True):
+                return None
+
+        return record
+
+    def check(self, fix=False):
+        """Check Redis records, the store-time index, counters and files.
+
+        Returns a list of warnings. Only `fix=True` changes data. Run repair
+        with writers stopped and a dedicated directory for this namespace.
+        """
+        with warnings.catch_warnings(record=True) as issues:
+            warnings.simplefilter('always')
+            scores = dict(self._redis.zrange(self._index_key, 0, -1, withscores=True))
+            files = self._redis.hgetall(self._files_key)
+            filenames = set()
+            count = size = 0
+
+            for rkey in dict.fromkeys(self._scan_keys()):
+                data = self._redis.get(rkey)
+                ttl = self._redis.pttl(rkey)
+                record = self._check_record(rkey, data, ttl, fix)
                 if record is None:
                     continue
 
-                if record.filename is not None:
-                    try:
-                        full_path = self._disk._path(record.filename)
-                        real_size = op.getsize(full_path)
-                    except (OSError, ValueError) as exc:
-                        warnings.warn('file unavailable: %s' % exc)
-
-                        if fix:
-                            self._redis.delete(rkey)
-                            self._redis.zrem(self._index_key, rkey)
-                            continue
-
-                    else:
-                        if record.size != real_size:
-                            message = 'wrong file size: %s, %d != %d'
-                            args = full_path, real_size, record.size
-                            warnings.warn(message % args)
-
-                            if fix:
-                                ttl = self._remaining_ttl_ms(rkey)
-                                if ttl is None:
-                                    continue
-                                record = record._replace(
-                                    size=real_size, expire_time=time.time() + ttl / 1000
-                                )
-                                if not self._redis.set(
-                                    rkey, self._pack(record), px=ttl, xx=True
-                                ):
-                                    continue
-
-                        filenames.add(full_path)
-                        expected = _dumps([record.filename, record.size])
-                        if files.pop(rkey, None) != expected:
-                            warnings.warn('wrong or missing file reference: %r' % rkey)
-                            if fix:
-                                self._redis.hset(self._files_key, rkey, expected)
-
                 count += 1
                 size += record.size
+                if scores.pop(rkey, None) != record.store_time:
+                    warnings.warn('wrong or missing index score: %r' % rkey)
+                    if fix:
+                        self._redis.zadd(self._index_key, {rkey: record.store_time})
+                if record.filename is not None:
+                    filenames.add(record.filename)
+                    expected = _dumps([record.filename, record.size])
+                    if files.pop(rkey, None) != expected:
+                        warnings.warn('wrong or missing file reference: %r' % rkey)
+                        if fix:
+                            self._redis.hset(self._files_key, rkey, expected)
 
+            for rkey in scores:
+                warnings.warn('stale index member: %r' % rkey)
+                if fix:
+                    self._redis.zrem(self._index_key, rkey)
             for rkey in files:
                 warnings.warn('stale file reference: %r' % rkey)
                 if fix:
                     self._redis.hdel(self._files_key, rkey)
 
-            # Check file system against record filenames.
-
-            for dirpath, _, files in os.walk(self._directory):
-                paths = [op.join(dirpath, filename) for filename in files]
-                error = set(paths) - filenames
-
-                for full_path in error:
-                    message = 'unknown file: %s' % full_path
-                    warnings.warn(message, UnknownFileWarning)
-
+            for field, expected in (('count', count), ('size', size)):
+                try:
+                    actual = self._meta_get(field)
+                except ValueError:
+                    actual = None
+                if actual != expected:
+                    warnings.warn('wrong %s: %r != %d' % (field, actual, expected))
                     if fix:
-                        os.remove(full_path)
+                        self._redis.hset(self._meta_key, field, expected)
 
-            # Check for empty directories (the root directory is exempt).
-
-            for dirpath, dirs, files in os.walk(self._directory):
-                if dirpath == self._directory:
-                    continue
-
-                if not (dirs or files):
-                    message = 'empty directory: %s' % dirpath
-                    warnings.warn(message, EmptyDirWarning)
-
-                    if fix:
-                        os.rmdir(dirpath)
-
-            # Check counters against actual records.
-
-            meta_count = self._meta_get('count')
-
-            if meta_count != count:
-                message = 'count != number of records; %d != %d'
-                warnings.warn(message % (meta_count, count))
-
-                if fix:
-                    self._redis.hset(self._meta_key, 'count', count)
-
-            meta_size = self._meta_get('size')
-
-            if meta_size != size:
-                message = 'size != sum of record sizes; %d != %d'
-                warnings.warn(message % (meta_size, size))
-
-                if fix:
-                    self._redis.hset(self._meta_key, 'size', size)
-
-            # Check the store-time index for stale members.
-
-            for member in self._redis.zrange(self._index_key, 0, -1):
-                if not self._is_entry_key(member) or not self._redis.exists(member):
-                    warnings.warn('stale index member: %r' % member)
-
-                    if fix:
-                        self._redis.zrem(self._index_key, member)
-
-            return warns
+            self._disk._check_files(filenames, fix)
+            return issues
 
     def evict(self, tag):
         """Remove items with matching `tag` from cache.
