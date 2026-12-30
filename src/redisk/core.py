@@ -710,6 +710,7 @@ class Cache:
         Returns a list of warnings. Only `fix=True` changes data. Run repair
         with writers stopped and a dedicated directory for this namespace.
         """
+        self._disk._check_directory()
         return self._index.check(self._check_record, fix)
 
     def evict(self, tag):

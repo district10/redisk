@@ -152,3 +152,44 @@ def test_repair_respects_custom_disk_modes(redis_client, tmp_path, cache_prefix)
     cache['key'] = 'ok'
     assert cache.check(fix=True) == []
     assert cache['key'] == 'ok'
+
+
+@pytest.mark.parametrize('replacement', ['missing', 'link', 'file', 'directory'])
+def test_repair_stops_if_the_cache_directory_moves(cache, tmp_path, replacement):
+    root = Path(cache.directory)
+    moved = tmp_path / 'moved'
+    unrelated = tmp_path / 'unrelated'
+    unrelated.mkdir()
+    target = unrelated / 'keep'
+    target.write_bytes(b'not a cache file')
+    data = b'x' * cache.disk_min_file_size
+    cache['file'] = data
+    root.rename(moved)
+    if replacement == 'link':
+        root.symlink_to(unrelated, target_is_directory=True)
+    elif replacement == 'file':
+        root.touch()
+    elif replacement == 'directory':
+        unrelated.rename(root)
+        target = root / 'keep'
+
+    with pytest.raises(OSError):
+        cache.check(fix=True)
+    assert target.read_bytes() == b'not a cache file'
+    if replacement == 'directory':
+        root.rename(unrelated)
+    elif replacement != 'missing':
+        root.unlink()
+    moved.rename(root)
+    assert cache['file'] == data
+    assert cache.check() == []
+
+
+def test_repair_propagates_directory_walk_failures(cache, monkeypatch):
+    def denied(path):
+        raise PermissionError(13, 'permission denied', path)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr('os.scandir', denied)
+        with pytest.raises(PermissionError):
+            cache.check(fix=True)

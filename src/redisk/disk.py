@@ -52,6 +52,12 @@ class Disk:
 
         """
         self._directory = op.realpath(directory)
+        # Cache creates the root first. A standalone Disk may create it
+        # lazily on the first write.
+        try:
+            self._root = os.stat(self._directory)
+        except FileNotFoundError:
+            self._root = None
         self.min_file_size = min_file_size
 
     def put(self, key):
@@ -265,9 +271,26 @@ class Disk:
             raise OSError('inconsistent cache filename: %r' % filename)
         return filename, path
 
+    def _check_directory(self):
+        """Stop repair if the original cache root is gone or redirected."""
+        current = os.stat(self._directory)
+        if (
+            not stat.S_ISDIR(current.st_mode)
+            or op.realpath(self._directory) != self._directory
+            or (self._root is not None and not op.samestat(self._root, current))
+        ):
+            raise OSError('cache directory changed: %s' % self._directory)
+
     def _check_files(self, filenames, fix):
         """Find orphans, pruning directories bottom-up without removing the root."""
-        for directory, dirs, files in os.walk(self._directory, topdown=False):
+        def onerror(error):
+            raise error
+
+        # The Redis scan can take time. Recheck before walking the tree.
+        self._check_directory()
+        for directory, dirs, files in os.walk(
+            self._directory, topdown=False, onerror=onerror
+        ):
             for name in files:
                 path = op.join(directory, name)
                 if op.relpath(path, self._directory) in filenames:
