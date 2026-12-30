@@ -52,7 +52,11 @@ def _dumps(obj):
 
 def _loads(data):
     """Deserialize msgpack bytes back to an object."""
-    return msgpack.unpackb(data, ext_hook=_msgpack_ext_hook, raw=False)
+    # The encoder accepts all hashable MessagePack types as map keys,
+    # including numbers and tuples (decoded by the extension hook).
+    return msgpack.unpackb(
+        data, ext_hook=_msgpack_ext_hook, raw=False, strict_map_key=False
+    )
 
 
 def _encode_key(db_key, raw):
