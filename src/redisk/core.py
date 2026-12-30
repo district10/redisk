@@ -365,7 +365,7 @@ class Cache:
         if self._redis.zadd(self._index_key, {rkey: now}):
             self._meta_incr('count')
         self._meta_incr('size', size if old is None else size - old.size)
-        self._cull()
+        self._cull(self.cull_limit)
         return True
 
     def _unindex(self, rkey):
@@ -419,35 +419,17 @@ class Cache:
         """
         self.set(key, value)
 
-    def _cull(self):
-        """Evict oldest items when over the size limit (called on writes)."""
-        cull_limit = self.cull_limit
+    def _cull(self, limit):
+        """Free only the excess disk bytes, in store-time order."""
+        if self.eviction_policy == 'none' or (limit is not None and limit <= 0):
+            return 0
 
-        if cull_limit == 0 or self.eviction_policy == 'none':
-            return
-
-        if self.volume() <= self.size_limit:
-            return
-
-        self._evict_oldest(cull_limit)
-
-    def _evict_oldest(self, limit):
-        """Evict up to `limit` items, oldest stored first.
-
-        Stale index members (whose Redis key has expired) are removed from
-        the index but do not count towards `limit`.
-
-        :return: count of items evicted
-
-        """
-        count = 0
-
-        while count < limit:
-            members = self._redis.zrange(self._index_key, 0, limit - count - 1)
-
+        excess = self.volume() - self.size_limit
+        count = offset = 0
+        while excess > 0:
+            members = self._redis.zrange(self._index_key, offset, offset + 99)
             if not members:
                 break
-
             for rkey in members:
                 if not self._is_entry_key(rkey):
                     self._redis.zrem(self._index_key, rkey)
@@ -455,9 +437,15 @@ class Cache:
                 record = self._get_record(rkey)
                 if record is None:
                     self._unindex(rkey)
-                else:
-                    count += self._delete_record(rkey, record)
-
+                elif not record.size:
+                    # Inline entries cannot release disk space. Only retained
+                    # members advance the offset in the shrinking sorted set.
+                    offset += 1
+                elif self._delete_record(rkey, record):
+                    count += 1
+                    excess -= record.size
+                    if excess <= 0 or count == limit:
+                        return count
         return count
 
     def touch(self, key, expire=None):
@@ -901,26 +889,7 @@ class Cache:
         :return: count of items removed
 
         """
-        now = time.time()
-
-        # Remove expired items.
-
-        count = self.expire(now)
-
-        # Remove items by policy.
-
-        if self.eviction_policy == 'none':
-            return count
-
-        while self.volume() > self.size_limit:
-            removed = self._evict_oldest(10)
-
-            if removed == 0:
-                break
-
-            count += removed
-
-        return count
+        return self.expire() + self._cull(None)
 
     def clear(self):
         """Remove all items from cache.

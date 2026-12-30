@@ -138,9 +138,11 @@ than `MAX_TTL_SECS` are clamped to it. There is no permanent storage.
 
 `size_limit` bounds the total size of **offloaded files** (inline values live
 in Redis and are not counted — Redis/Kvrocks manages its own capacity). After
-every write, if `volume()` exceeds `size_limit`, up to `cull_limit` oldest
-entries are evicted (`eviction_policy='least-recently-stored'`, the default;
-`'none'` disables eviction). `cache.cull()` evicts until under the limit.
+every write, if `volume()` exceeds `size_limit`, the oldest file-backed
+entries are evicted until the excess is gone or `cull_limit` is reached.
+The default policy is `'least-recently-stored'`. Set `cull_limit=0` to run
+eviction manually with `cache.cull()`, or `eviction_policy='none'` to
+disable size-based eviction entirely.
 
 ### When is the disk cleaned?
 

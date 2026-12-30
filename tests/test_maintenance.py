@@ -52,3 +52,42 @@ def test_scan_duplicates_are_not_counted_twice(cache, redis_client, monkeypatch)
     assert len(cache) == 2
     assert cache.clear() == 2
     assert len(cache) == 0
+
+
+@pytest.mark.parametrize('manual', [False, True])
+def test_evict_only_enough_file_backed_entries(cache, manual):
+    blob = b'x' * cache.disk_min_file_size
+    cache.size_limit = 2 * len(blob)
+    if manual:
+        cache.cull_limit = 0
+    cache['inline'] = 7
+    for key in range(3):
+        cache[key] = blob
+
+    if manual:
+        assert cache.cull() == 1
+    assert set(cache) == {'inline', 1, 2}
+    assert cache.volume() == cache.size_limit
+    assert cache.check() == []
+
+
+def test_inline_values_do_not_consume_cull_limit(cache):
+    for i in range(115):
+        cache[i] = i
+    cache.cull_limit = 1
+    cache.size_limit = 0
+    cache['file'] = b'x' * cache.disk_min_file_size
+    assert set(cache) == set(range(115))
+    assert cache.volume() == 0
+
+
+def test_automatic_limit_is_distinct_from_manual_cull(cache):
+    blob = b'x' * cache.disk_min_file_size
+    cache.cull_limit = 1
+    for i in range(3):
+        cache[i] = blob
+    cache.size_limit = 0
+    cache[3] = blob
+    assert set(cache) == {1, 2, 3}
+    assert cache.cull() == 3
+    assert cache.check() == []
