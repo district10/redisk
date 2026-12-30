@@ -151,3 +151,36 @@ def test_expired_file_replaced_by_another_file(cache, redis_client):
     assert cache.volume() == len(blob) * 2
     assert len(cache) == 1
     assert cache.check() == []
+
+
+@pytest.mark.parametrize('operation', ['evict', 'check', 'clear'])
+def test_bulk_maintenance_uses_bounded_non_transactional_batches(
+    cache, redis_client, monkeypatch, operation
+):
+    for i in range(223):
+        cache[i] = i
+
+    sizes = []
+    original = redis_client.pipeline
+
+    def pipeline(*, transaction):
+        assert not transaction
+        pipe = original(transaction=transaction)
+        execute = pipe.execute
+
+        def record_size():
+            sizes.append(len(pipe))
+            return execute()
+
+        pipe.execute = record_size
+        return pipe
+
+    monkeypatch.setattr(redis_client, 'pipeline', pipeline)
+    if operation == 'evict':
+        assert cache.evict('missing') == 0
+    elif operation == 'clear':
+        assert cache.clear() == 223
+    else:
+        assert cache.check() == []
+    assert 2 <= len(sizes) < 20
+    assert max(sizes) <= 200

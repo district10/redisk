@@ -26,6 +26,7 @@ import time
 import warnings
 from collections import namedtuple
 from contextlib import suppress
+from itertools import islice
 
 import redis
 
@@ -67,6 +68,15 @@ _Record = namedtuple(
     '_Record',
     'store_time expire_time tag size mode filename value',
 )
+
+
+_BATCH_SIZE = 100
+
+
+def _batches(items):
+    iterator = iter(items)
+    while batch := list(islice(iterator, _BATCH_SIZE)):
+        yield batch
 
 
 def args_to_key(base, args, kwargs, typed, ignore):
@@ -265,7 +275,7 @@ class Cache:
         )
 
     def _scan_keys(self):
-        for rkey in self._redis.scan_iter(match=self._key_pattern, count=100):
+        for rkey in self._redis.scan_iter(match=self._key_pattern, count=_BATCH_SIZE):
             if self._is_entry_key(rkey):
                 yield rkey
 
@@ -282,8 +292,21 @@ class Cache:
                     keys[rkey] = None
                 else:
                     self._redis.zrem(self._index_key, rkey)
-        for rkey in keys:
-            yield rkey, self._get_record(rkey)
+        for rkey, data, _ in self._read_many(keys):
+            yield rkey, self._unpack(data) if data is not None else None
+
+    def _read_many(self, keys, *, with_ttl=False):
+        """Fetch small batches without MULTI/EXEC or a round trip per entry."""
+        for batch in _batches(keys):
+            with self._redis.pipeline(transaction=False) as pipe:
+                for rkey in batch:
+                    pipe.get(rkey)
+                    if with_ttl:
+                        pipe.pttl(rkey)
+                replies = iter(pipe.execute())
+            for rkey in batch:
+                data = next(replies)
+                yield rkey, data, next(replies) if with_ttl else None
 
     @staticmethod
     def _pack(record):
@@ -458,7 +481,7 @@ class Cache:
         excess = self.volume() - self.size_limit
         count = offset = 0
         while excess > 0:
-            members = self._redis.zrange(self._index_key, offset, offset + 99)
+            members = self._redis.zrange(self._index_key, offset, offset + _BATCH_SIZE - 1)
             if not members:
                 break
             for rkey in members:
@@ -829,9 +852,8 @@ class Cache:
             filenames = set()
             count = size = 0
 
-            for rkey in dict.fromkeys(self._scan_keys()):
-                data = self._redis.get(rkey)
-                ttl = self._redis.pttl(rkey)
+            keys = dict.fromkeys(self._scan_keys())
+            for rkey, data, ttl in self._read_many(keys, with_ttl=True):
                 record = self._check_record(rkey, data, ttl, fix)
                 if record is None:
                     continue
