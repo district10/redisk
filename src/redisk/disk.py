@@ -19,6 +19,11 @@ MODE_TEXT = 3
 MODE_MSGPACK = 4
 
 
+def _open_without_links(path, flags):
+    """Ask the kernel to reject symlinks anywhere in the path."""
+    return os.open(path, flags | os.O_NOFOLLOW_ANY)
+
+
 class Constant(tuple):
     """Pretty display of immutable constant."""
 
@@ -184,17 +189,16 @@ class Disk:
             return value
         elif mode == MODE_BINARY:
             if read:
-                return open(self._path(filename), 'rb')
+                return self._open(filename, 'rb')
             else:
-                with open(self._path(filename), 'rb') as reader:
+                with self._open(filename, 'rb') as reader:
                     return reader.read()
         elif mode == MODE_TEXT:
-            full_path = self._path(filename)
-            with open(full_path, 'r', encoding='utf-8', newline='') as reader:
+            with self._open(filename, 'r', encoding='utf-8', newline='') as reader:
                 return reader.read()
         elif mode == MODE_MSGPACK:
             if value is None:
-                with open(self._path(filename), 'rb') as reader:
+                with self._open(filename, 'rb') as reader:
                     return _loads(reader.read())
             else:
                 return _loads(value)
@@ -247,22 +251,31 @@ class Disk:
         filename = op.join(sub_dir, name)
         return filename, op.join(self._directory, filename)
 
-    def _path(self, filename):
-        """Resolve a canonical relative name without following nested links."""
+    def _join(self, filename):
+        """Accept only canonical relative filenames beneath the cache root."""
         if (
             not isinstance(filename, str)
             or not filename
             or '\0' in filename
             or op.isabs(filename)
             or op.splitdrive(filename)[0]
+            or any(part in ('', '.', '..') for part in filename.split(os.sep))
         ):
             raise OSError('invalid cache filename: %r' % (filename,))
-        path = op.join(self._directory, filename)
-        # The root itself was resolved at construction. Any further change
-        # would traverse a link or a "." / ".." path component.
+        return op.join(self._directory, filename)
+
+    def _path(self, filename):
+        """Check for symlinks when a path is needed outside open()."""
+        path = self._join(filename)
         if op.realpath(path) != path:
             raise OSError('unsafe cache filename: %r' % filename)
         return path
+
+    def _open(self, filename, mode, **options):
+        # Where available, combine link checks and opening in one syscall.
+        if hasattr(os, 'O_NOFOLLOW_ANY'):
+            return open(self._join(filename), mode, opener=_open_without_links, **options)
+        return open(self._path(filename), mode, **options)
 
     def _new_file(self, key, value):
         filename, full_path = self.filename(key, value)

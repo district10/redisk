@@ -11,7 +11,12 @@ from redisk import Cache, Disk
 
 
 @pytest.mark.parametrize('path_kind', ['absolute', 'parent', 'link', 'linked_dir'])
-def test_invalid_record_paths_never_reach_other_files(cache, tmp_path, path_kind):
+@pytest.mark.parametrize('portable', [False, True])
+def test_invalid_record_paths_never_reach_other_files(
+    cache, tmp_path, path_kind, portable, monkeypatch
+):
+    if portable:
+        monkeypatch.delattr(os, 'O_NOFOLLOW_ANY', raising=False)
     root = Path(cache.directory)
     outside = tmp_path / 'other'
     outside.mkdir()
@@ -45,6 +50,18 @@ def test_invalid_record_paths_never_reach_other_files(cache, tmp_path, path_kind
     assert cache.check(fix=True)
     assert 'repair' not in cache
     assert target.read_bytes() == b'private'
+
+
+def test_portable_file_reads_preserve_payload_and_handle_name(cache, monkeypatch):
+    monkeypatch.delattr(os, 'O_NOFOLLOW_ANY', raising=False)
+    cache.disk.min_file_size = 1
+    for value in (b'binary', 'utf-8 文本', {'data': (1, 2)}):
+        cache['value'] = value
+        assert cache['value'] == value
+        if isinstance(value, bytes):
+            with cache.read('value') as handle:
+                assert Path(handle.name).is_file()
+                assert handle.read() == value
 
 
 def test_file_creation_rejects_linked_subdirectory(redis_client, tmp_path, cache_prefix):
