@@ -35,20 +35,21 @@ def redis_client():
 
 
 @pytest.fixture
-def cache(redis_client, tmp_path):
-    prefix = 'redisk-test-%s' % uuid.uuid4().hex[:12]
-    cache = redisk.Cache(
-        redis_client,
-        str(tmp_path / 'offload'),
-        prefix=prefix,
-    )
+def cache_prefix(redis_client):
+    """Give each test its own namespace, including custom Disk clients."""
+    prefix = 'redisk-test-%s:' % uuid.uuid4().hex
+    yield prefix
 
-    with cache:
-        yield cache
-
-    # Clean up Redis keys when running against a real server.
-    keys = list(
-        redis_client.scan_iter(match=prefix.encode('utf-8') + b':*', count=1000)
-    )
+    # Finish scanning before deleting so a shrinking keyspace cannot skip
+    # a page. Include custom prefixes derived from the same test namespace.
+    keys = list(redis_client.scan_iter(match=prefix.encode() + b'*', count=1000))
     if keys:
         redis_client.delete(*keys)
+
+
+@pytest.fixture
+def cache(redis_client, tmp_path, cache_prefix):
+    with redisk.Cache(
+        redis_client, tmp_path / 'offload', prefix=cache_prefix
+    ) as cache:
+        yield cache

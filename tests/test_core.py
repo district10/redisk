@@ -44,11 +44,11 @@ def test_init_path(cache):
     assert cache.directory == other.directory
 
 
-def test_init_disk(redis_client, tmp_path):
+def test_init_disk(redis_client, tmp_path, cache_prefix):
     with dc.Cache(
         redis_client,
         str(tmp_path / 'offload'),
-        prefix='redisk-test-init-disk',
+        prefix=cache_prefix,
         disk_min_file_size=2**20,
     ) as cache:
         key = (None, 0, 'abc')
@@ -79,11 +79,11 @@ def test_eviction_policy_valueerror(cache):
         )
 
 
-def test_custom_disk(redis_client, tmp_path):
+def test_custom_disk(redis_client, tmp_path, cache_prefix):
     with dc.Cache(
         redis_client,
         str(tmp_path / 'offload'),
-        prefix='redisk-test-custom-disk',
+        prefix=cache_prefix,
         disk=dc.JSONDisk,
         disk_compress_level=6,
     ) as cache:
@@ -108,13 +108,13 @@ class SHA256FilenameDisk(dc.Disk):
         return filename, full_path
 
 
-def test_custom_filename_disk(redis_client, tmp_path):
+def test_custom_filename_disk(redis_client, tmp_path, cache_prefix):
     directory = str(tmp_path / 'offload')
 
     with dc.Cache(
         redis_client,
         directory,
-        prefix='redisk-test-sha256-disk',
+        prefix=cache_prefix,
         disk=SHA256FilenameDisk,
     ) as cache:
         for count in range(100, 200):
