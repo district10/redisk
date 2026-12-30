@@ -20,17 +20,15 @@ import functools as ft
 import math
 import os
 import os.path as op
-import re
 import tempfile
 import time
 import warnings
-from collections import namedtuple
 from contextlib import suppress
-from itertools import islice
 
 import redis
 
-from ._codec import _decode_key, _dumps, _encode_key, _loads, full_name
+from ._codec import Record, _decode_key, _encode_key, full_name
+from ._index import Index
 from .disk import ENOVAL, Disk
 
 # Preserve imports and pickles referring to the original redisk.core names.
@@ -62,22 +60,6 @@ EVICTION_POLICY = (
     'none',
     'least-recently-stored',
 )
-
-# Record stored (msgpack-encoded) as the Redis value for each cache entry.
-_Record = namedtuple(
-    '_Record',
-    'store_time expire_time tag size mode filename value',
-)
-
-
-_BATCH_SIZE = 100
-
-
-def _batches(items):
-    iterator = iter(items)
-    while batch := list(islice(iterator, _BATCH_SIZE)):
-        yield batch
-
 
 def args_to_key(base, args, kwargs, typed, ignore):
     """Create cache key out of function arguments.
@@ -174,12 +156,6 @@ class Cache:
         self._set_get = True
         self._prefix = prefix
         self._key_prefix = cache_key_prefix
-        # Redis SCAN MATCH uses glob syntax, including backslash escapes.
-        self._key_pattern = re.sub(rb'([*?\[\]\\])', rb'\\\1', cache_key_prefix) + b'*'
-        self._meta_key = (prefix + ':meta').encode('utf-8')
-        self._index_key = (prefix + ':index').encode('utf-8')
-        self._files_key = (prefix + ':files').encode('utf-8')
-
         if default_ttl is None:
             self._default_ttl = MAX_TTL_SECS
         else:
@@ -227,6 +203,11 @@ class Cache:
             self.close()
             raise ValueError('Redis clients must use decode_responses=False')
 
+        self._index = Index(self._redis, self._disk, prefix, cache_key_prefix)
+        self._meta_key = self._index.meta_key
+        self._index_key = self._index.index_key
+        self._files_key = self._index.files_key
+
     @property
     def directory(self):
         """Cache directory for offloaded files."""
@@ -267,63 +248,6 @@ class Cache:
         db_key, raw = self._disk.put(key)
         return self._key_prefix + _encode_key(db_key, raw)
 
-    def _is_entry_key(self, rkey):
-        """Do not trust a glob match or a stale index member on its own."""
-        return (
-            rkey.startswith(self._key_prefix)
-            and rkey not in (self._meta_key, self._index_key, self._files_key)
-            and rkey.startswith((b'b', b's', b'i', b'f', b'm'), len(self._key_prefix))
-        )
-
-    def _scan_keys(self):
-        for rkey in self._redis.scan_iter(match=self._key_pattern, count=_BATCH_SIZE):
-            if self._is_entry_key(rkey):
-                yield rkey
-
-    def _maintenance_records(self, *, include_index=False):
-        """Finish SCAN before mutating the keyspace and ignore duplicates.
-
-        Snapshot only keys, not their potentially large values. Include
-        indexed keys for jobs that also reclaim expired entries.
-        """
-        keys = dict.fromkeys(self._scan_keys())
-        if include_index:
-            for rkey in self._redis.zrange(self._index_key, 0, -1):
-                if self._is_entry_key(rkey):
-                    keys[rkey] = None
-                else:
-                    self._redis.zrem(self._index_key, rkey)
-        for rkey, data, _ in self._read_many(keys):
-            yield rkey, self._unpack(data) if data is not None else None
-
-    def _read_many(self, keys, *, with_ttl=False):
-        """Fetch small batches without MULTI/EXEC or a round trip per entry."""
-        for batch in _batches(keys):
-            with self._redis.pipeline(transaction=False) as pipe:
-                for rkey in batch:
-                    pipe.get(rkey)
-                    if with_ttl:
-                        pipe.pttl(rkey)
-                replies = iter(pipe.execute())
-            for rkey in batch:
-                data = next(replies)
-                yield rkey, data, next(replies) if with_ttl else None
-
-    @staticmethod
-    def _pack(record):
-        return _dumps(list(record))
-
-    @staticmethod
-    def _unpack(data):
-        return _Record(*_loads(data))
-
-    def _meta_incr(self, field, delta=1):
-        self._redis.hincrby(self._meta_key, field, delta)
-
-    def _meta_get(self, field):
-        value = self._redis.hget(self._meta_key, field)
-        return 0 if value is None else int(value)
-
     def _ttl_ms(self, expire):
         """Use the same positive millisecond TTL for Redis and the record."""
         seconds = self._default_ttl if expire is None else min(expire, MAX_TTL_SECS)
@@ -337,10 +261,6 @@ class Cache:
         if ttl == -1:
             return self._ttl_ms(None)
         return max(1, min(ttl, MAX_TTL_SECS * 1000))
-
-    def _get_record(self, rkey):
-        data = self._redis.get(rkey)
-        return self._unpack(data) if data is not None else None
 
     def _replace(self, rkey, data, ttl):
         """Return the exact value replaced by SET GET when supported."""
@@ -374,8 +294,8 @@ class Cache:
                     return False
 
             now = time.time()
-            record = _Record(now, now + ttl / 1000, tag, size, mode, filename, db_value)
-            data = self._pack(record)
+            record = Record(now, now + ttl / 1000, tag, size, mode, filename, db_value)
+            data = record.pack()
             try:
                 if nx or update:
                     published = self._redis.set(rkey, data, px=ttl, nx=nx, xx=update)
@@ -386,14 +306,14 @@ class Cache:
                         # A corrupt envelope can still have a valid reference
                         # in the file hash, just like an expired entry.
                         with suppress(ValueError, TypeError):
-                            old = self._unpack(previous)
+                            old = Record.unpack(previous)
             except (redis.ConnectionError, redis.TimeoutError):
                 # A lost reply is ambiguous. If Redis is still unavailable,
                 # leave a possible orphan for check() rather than break a hit.
                 if filename is not None:
                     published = True
                     with suppress(redis.RedisError, ValueError, TypeError):
-                        current = self._get_record(rkey)
+                        current = self._index.get_record(rkey)
                         published = current is not None and current.filename == filename
                 raise
         finally:
@@ -405,137 +325,9 @@ class Cache:
 
         # After SET succeeds, bookkeeping failures must never remove the
         # published file. check(fix=True) can reconcile the index and totals.
-        self._index_record(rkey, record, old)
+        self._index.store(rkey, record, old)
         self._cull(self.cull_limit)
         return True
-
-    def _file_info(self, rkey):
-        """Look up an offload even after Redis has expired the entry."""
-        data = self._redis.hget(self._files_key, rkey)
-        return _loads(data) if data is not None else (None, 0)
-
-    def _index_record(self, rkey, record, old):
-        old_name, old_size = (old.filename, old.size) if old else (None, 0)
-        if old_name is not None:
-            self._disk.remove(old_name)
-
-        if self._redis.zadd(self._index_key, {rkey: record.store_time}):
-            self._meta_incr('count')
-            # A previous SET might not have reached its indexing step yet.
-            old_size = 0
-        elif old is None:
-            # A TTL-expired entry still occupied the slot. Recover its file
-            # reference before publishing the replacement in the file hash.
-            old_name, old_size = self._file_info(rkey)
-            if old_name is not None:
-                current = self._get_record(rkey)
-                if current is not None and current.filename == old_name:
-                    # A later write has already published its file metadata.
-                    # Never mistake that file for an expired predecessor.
-                    self._redis.zadd(self._index_key, {rkey: current.store_time})
-                    return
-                self._disk.remove(old_name)
-
-        if record.filename is not None:
-            data = _dumps([record.filename, record.size])
-            self._redis.hset(self._files_key, rkey, data)
-        elif old_name is not None:
-            self._redis.hdel(self._files_key, rkey)
-        if record.size != old_size:
-            self._meta_incr('size', record.size - old_size)
-
-    def _release(self, count, files):
-        """Reconcile a batch of removed index slots and their offloads."""
-        if not files:
-            if count:
-                self._meta_incr('count', -count)
-            return 0
-
-        size = sum(size for _, size in files.values())
-        try:
-            with self._redis.pipeline(transaction=False) as pipe:
-                pipe.hdel(self._files_key, *files)
-                if count:
-                    pipe.hincrby(self._meta_key, 'count', -count)
-                if size:
-                    pipe.hincrby(self._meta_key, 'size', -size)
-                pipe.execute()
-        finally:
-            for filename, _ in files.values():
-                self._disk.remove(filename)
-        return size
-
-    def _purge_stale(self, keys):
-        """Recheck expired keys and release only the slots we actually removed."""
-        if not keys:
-            return 0, 0
-
-        with self._redis.pipeline(transaction=False) as pipe:
-            for rkey in keys:
-                pipe.hget(self._files_key, rkey)
-                pipe.exists(rkey)
-            results = iter(pipe.execute())
-
-        candidates = {}
-        for rkey in keys:
-            data, exists = next(results), next(results)
-            if not exists:
-                candidates[rkey] = data
-        if not candidates:
-            return 0, 0
-
-        with self._redis.pipeline(transaction=False) as pipe:
-            for rkey in candidates:
-                pipe.zrem(self._index_key, rkey)
-            removed = pipe.execute()
-
-        files = {
-            rkey: _loads(candidates[rkey])
-            for rkey, deleted in zip(candidates, removed)
-            if deleted and candidates[rkey] is not None
-        }
-        count = sum(removed)
-        return count, self._release(count, files)
-
-    def _delete_records(self, records):
-        """Remove a batch, keeping per-entry DEL results for racing callers."""
-        if not records:
-            return 0
-        if len(records) == 1:
-            deleted = [self._redis.delete(next(iter(records)))]
-        else:
-            with self._redis.pipeline(transaction=False) as pipe:
-                for rkey in records:
-                    pipe.delete(rkey)
-                deleted = pipe.execute()
-
-        keys = [rkey for rkey, ok in zip(records, deleted) if ok]
-        if keys:
-            removed = self._redis.zrem(self._index_key, *keys)
-            files = {
-                key: (records[key].filename, records[key].size)
-                for key in keys if records[key].filename is not None
-            }
-            self._release(removed, files)
-        return len(keys)
-
-    def _delete_record(self, rkey, record):
-        return bool(self._delete_records({rkey: record}))
-
-    def _remove_matching(self, matches, *, purge_stale=False):
-        """Return separate totals for deleted entries and stale index slots."""
-        deleted = purged = 0
-        records = self._maintenance_records(include_index=purge_stale)
-        for batch in _batches(records):
-            if purge_stale:
-                stale = [key for key, record in batch if record is None]
-                removed, _ = self._purge_stale(stale)
-                purged += removed
-            deleted += self._delete_records({
-                key: record for key, record in batch
-                if record is not None and matches(record)
-            })
-        return deleted, purged
 
     def set(self, key, value, expire=None, read=False, tag=None):
         """Set `key` and `value` item in cache.
@@ -566,36 +358,9 @@ class Cache:
         self.set(key, value)
 
     def _cull(self, limit):
-        """Free only the excess disk bytes, in store-time order."""
         if self.eviction_policy == 'none' or (limit is not None and limit <= 0):
             return 0
-
-        excess = self.volume() - self.size_limit
-        count = offset = 0
-        while excess > 0:
-            members = self._redis.zrange(self._index_key, offset, offset + _BATCH_SIZE - 1)
-            if not members:
-                break
-            for rkey in members:
-                if not self._is_entry_key(rkey):
-                    self._redis.zrem(self._index_key, rkey)
-                    continue
-                record = self._get_record(rkey)
-                if record is None:
-                    _, freed = self._purge_stale([rkey])
-                    excess -= freed
-                    if excess <= 0:
-                        return count
-                elif not record.size:
-                    # Inline entries cannot release disk space. Only retained
-                    # members advance the offset in the shrinking sorted set.
-                    offset += 1
-                elif self._delete_record(rkey, record):
-                    count += 1
-                    excess -= record.size
-                    if excess <= 0 or count == limit:
-                        return count
-        return count
+        return self._index.cull(self.size_limit, limit)
 
     def touch(self, key, expire=None):
         """Touch `key` in cache and update `expire` time.
@@ -607,15 +372,15 @@ class Cache:
 
         """
         rkey = self._rkey(key)
-        record = self._get_record(rkey)
+        record = self._index.get_record(rkey)
         if record is None:
             return False
         if expire is not None and expire <= 0:
-            return self._delete_record(rkey, record)
+            return self._index.delete(rkey, record)
 
         ttl = self._ttl_ms(expire)
         record = record._replace(expire_time=time.time() + ttl / 1000)
-        return bool(self._redis.set(rkey, self._pack(record), px=ttl, xx=True))
+        return bool(self._redis.set(rkey, record.pack(), px=ttl, xx=True))
 
     def add(self, key, value, expire=None, read=False, tag=None):
         """Add `key` and `value` item to cache.
@@ -660,7 +425,7 @@ class Cache:
 
         """
         rkey = self._rkey(key)
-        old = self._get_record(rkey)
+        old = self._index.get_record(rkey)
         if old is not None:
             value = self._disk.fetch(old.mode, old.filename, old.value, False) + delta
             if self._store(key, rkey, value, None, tag=old.tag, old=old):
@@ -730,10 +495,10 @@ class Cache:
         :return: value for item or default if key not found
 
         """
-        record = self._get_record(self._rkey(key))
+        record = self._index.get_record(self._rkey(key))
         value = self._fetch(record, read)
         if self.statistics:
-            self._meta_incr('misses' if value is ENOVAL else 'hits')
+            self._index.increment('misses' if value is ENOVAL else 'hits')
         return self._result(value, record, default, expire_time, tag)
 
     def __getitem__(self, key):
@@ -788,9 +553,9 @@ class Cache:
 
         """
         rkey = self._rkey(key)
-        record = self._get_record(rkey)
+        record = self._index.get_record(rkey)
         value = self._fetch(record)
-        if record is not None and not self._delete_record(rkey, record):
+        if record is not None and not self._index.delete(rkey, record):
             value = ENOVAL
         return self._result(value, record, default, expire_time, tag)
 
@@ -814,8 +579,8 @@ class Cache:
 
         """
         rkey = self._rkey(key)
-        record = self._get_record(rkey)
-        return record is not None and self._delete_record(rkey, record)
+        record = self._index.get_record(rkey)
+        return record is not None and self._index.delete(rkey, record)
 
     def memoize(self, name=None, typed=False, expire=None, tag=None, ignore=()):
         """Memoizing cache decorator.
@@ -882,7 +647,7 @@ class Cache:
             return None
 
         try:
-            record = self._unpack(data)
+            record = Record.unpack(data)
             if not math.isfinite(record.store_time):
                 raise ValueError('invalid store time')
             if record.expire_time is not None and not math.isfinite(record.expire_time):
@@ -926,7 +691,7 @@ class Cache:
                     return None
 
             record = record._replace(size=size, expire_time=time.time() + ttl / 1000)
-            if not self._redis.set(rkey, self._pack(record), px=ttl, xx=True):
+            if not self._redis.set(rkey, record.pack(), px=ttl, xx=True):
                 return None
 
         return record
@@ -937,54 +702,7 @@ class Cache:
         Returns a list of warnings. Only `fix=True` changes data. Run repair
         with writers stopped and a dedicated directory for this namespace.
         """
-        with warnings.catch_warnings(record=True) as issues:
-            warnings.simplefilter('always')
-            scores = dict(self._redis.zrange(self._index_key, 0, -1, withscores=True))
-            files = self._redis.hgetall(self._files_key)
-            filenames = set()
-            count = size = 0
-
-            keys = dict.fromkeys(self._scan_keys())
-            for rkey, data, ttl in self._read_many(keys, with_ttl=True):
-                record = self._check_record(rkey, data, ttl, fix)
-                if record is None:
-                    continue
-
-                count += 1
-                size += record.size
-                if scores.pop(rkey, None) != record.store_time:
-                    warnings.warn('wrong or missing index score: %r' % rkey)
-                    if fix:
-                        self._redis.zadd(self._index_key, {rkey: record.store_time})
-                if record.filename is not None:
-                    filenames.add(record.filename)
-                    expected = _dumps([record.filename, record.size])
-                    if files.pop(rkey, None) != expected:
-                        warnings.warn('wrong or missing file reference: %r' % rkey)
-                        if fix:
-                            self._redis.hset(self._files_key, rkey, expected)
-
-            for rkey in scores:
-                warnings.warn('stale index member: %r' % rkey)
-                if fix:
-                    self._redis.zrem(self._index_key, rkey)
-            for rkey in files:
-                warnings.warn('stale file reference: %r' % rkey)
-                if fix:
-                    self._redis.hdel(self._files_key, rkey)
-
-            for field, expected in (('count', count), ('size', size)):
-                try:
-                    actual = self._meta_get(field)
-                except ValueError:
-                    actual = None
-                if actual != expected:
-                    warnings.warn('wrong %s: %r != %d' % (field, actual, expected))
-                    if fix:
-                        self._redis.hset(self._meta_key, field, expected)
-
-            self._disk._check_files(filenames, fix)
-            return issues
+        return self._index.check(self._check_record, fix)
 
     def evict(self, tag):
         """Remove items with matching `tag` from cache.
@@ -996,7 +714,7 @@ class Cache:
         :return: count of items removed
 
         """
-        deleted, _ = self._remove_matching(lambda record: record.tag == tag)
+        deleted, _ = self._index.remove_matching(lambda record: record.tag == tag)
         return deleted
 
     def expire(self, now=None):
@@ -1017,7 +735,7 @@ class Cache:
         def expired(record):
             return record.expire_time is not None and record.expire_time <= now
 
-        deleted, purged = self._remove_matching(expired, purge_stale=True)
+        deleted, purged = self._index.remove_matching(expired, purge_stale=True)
         return deleted + purged
 
     def cull(self):
@@ -1040,7 +758,7 @@ class Cache:
         :return: count of items removed
 
         """
-        deleted, _ = self._remove_matching(lambda record: True, purge_stale=True)
+        deleted, _ = self._index.remove_matching(lambda record: True, purge_stale=True)
         return deleted
 
     def iterkeys(self):
@@ -1052,7 +770,7 @@ class Cache:
         :return: iterator of cache keys
 
         """
-        for rkey in self._scan_keys():
+        for rkey in self._index.scan_keys():
             encoded = rkey[len(self._key_prefix) :]
             db_key, raw = _decode_key(encoded)
             yield self._disk.get(db_key, raw)
@@ -1076,8 +794,8 @@ class Cache:
         :return: (hits, misses)
 
         """
-        hits = self._meta_get('hits')
-        misses = self._meta_get('misses')
+        hits = self._index.counter('hits')
+        misses = self._index.counter('misses')
 
         if reset:
             self._redis.hset(
@@ -1097,7 +815,7 @@ class Cache:
         :return: size in bytes
 
         """
-        return self._meta_get('size')
+        return self._index.counter('size')
 
     def close(self):
         """Close the Redis connection.
@@ -1123,7 +841,7 @@ class Cache:
         or :meth:`check` with ``fix=True``.
 
         """
-        return self._meta_get('count')
+        return self._index.counter('count')
 
     def __getstate__(self):
         if self._redis_url is None:

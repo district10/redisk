@@ -1,0 +1,290 @@
+"""Redis bookkeeping, file reclamation and bounded maintenance requests."""
+
+import re
+import warnings
+from itertools import islice
+
+from ._codec import Record, _dumps, _loads
+
+_BATCH_SIZE = 100
+
+
+def _batches(items):
+    iterator = iter(items)
+    while batch := list(islice(iterator, _BATCH_SIZE)):
+        yield batch
+
+
+class Index:
+    """Keep the store-time index, offload references and counters together."""
+
+    def __init__(self, client, disk, prefix, cache_key_prefix):
+        self._redis = client
+        self._disk = disk
+        self._key_prefix = cache_key_prefix
+        # Redis SCAN MATCH uses glob syntax, including backslash escapes.
+        self._key_pattern = re.sub(rb'([*?\[\]\\])', rb'\\\1', cache_key_prefix) + b'*'
+        self.meta_key = (prefix + ':meta').encode('utf-8')
+        self.index_key = (prefix + ':index').encode('utf-8')
+        self.files_key = (prefix + ':files').encode('utf-8')
+
+    def _is_entry_key(self, rkey):
+        """Do not trust a glob match or a stale index member on its own."""
+        return (
+            rkey.startswith(self._key_prefix)
+            and rkey not in (self.meta_key, self.index_key, self.files_key)
+            and rkey.startswith((b'b', b's', b'i', b'f', b'm'), len(self._key_prefix))
+        )
+
+    def scan_keys(self):
+        for rkey in self._redis.scan_iter(match=self._key_pattern, count=_BATCH_SIZE):
+            if self._is_entry_key(rkey):
+                yield rkey
+
+    def _maintenance_records(self, *, include_index=False):
+        """Finish SCAN before mutating the keyspace and ignore duplicates.
+
+        Snapshot only keys, not their potentially large values. Include
+        indexed keys for jobs that also reclaim expired entries.
+        """
+        keys = dict.fromkeys(self.scan_keys())
+        if include_index:
+            for rkey in self._redis.zrange(self.index_key, 0, -1):
+                if self._is_entry_key(rkey):
+                    keys[rkey] = None
+                else:
+                    self._redis.zrem(self.index_key, rkey)
+        for rkey, data, _ in self._read_many(keys):
+            yield rkey, Record.unpack(data) if data is not None else None
+
+    def _read_many(self, keys, *, with_ttl=False):
+        """Fetch small batches without MULTI/EXEC or a round trip per entry."""
+        for batch in _batches(keys):
+            with self._redis.pipeline(transaction=False) as pipe:
+                for rkey in batch:
+                    pipe.get(rkey)
+                    if with_ttl:
+                        pipe.pttl(rkey)
+                replies = iter(pipe.execute())
+            for rkey in batch:
+                data = next(replies)
+                yield rkey, data, next(replies) if with_ttl else None
+
+    def increment(self, field, delta=1):
+        self._redis.hincrby(self.meta_key, field, delta)
+
+    def counter(self, field):
+        value = self._redis.hget(self.meta_key, field)
+        return 0 if value is None else int(value)
+
+    def get_record(self, rkey):
+        data = self._redis.get(rkey)
+        return Record.unpack(data) if data is not None else None
+
+    def _file_info(self, rkey):
+        """Look up an offload even after Redis has expired the entry."""
+        data = self._redis.hget(self.files_key, rkey)
+        return _loads(data) if data is not None else (None, 0)
+
+    def store(self, rkey, record, old):
+        old_name, old_size = (old.filename, old.size) if old else (None, 0)
+        if old_name is not None:
+            self._disk.remove(old_name)
+
+        if self._redis.zadd(self.index_key, {rkey: record.store_time}):
+            self.increment('count')
+            # A previous SET might not have reached its indexing step yet.
+            old_size = 0
+        elif old is None:
+            # A TTL-expired entry still occupied the slot. Recover its file
+            # reference before publishing the replacement in the file hash.
+            old_name, old_size = self._file_info(rkey)
+            if old_name is not None:
+                current = self.get_record(rkey)
+                if current is not None and current.filename == old_name:
+                    # A later write has already published its file metadata.
+                    # Never mistake that file for an expired predecessor.
+                    self._redis.zadd(self.index_key, {rkey: current.store_time})
+                    return
+                self._disk.remove(old_name)
+
+        if record.filename is not None:
+            data = _dumps([record.filename, record.size])
+            self._redis.hset(self.files_key, rkey, data)
+        elif old_name is not None:
+            self._redis.hdel(self.files_key, rkey)
+        if record.size != old_size:
+            self.increment('size', record.size - old_size)
+
+    def _release(self, count, files):
+        """Reconcile a batch of removed index slots and their offloads."""
+        if not files:
+            if count:
+                self.increment('count', -count)
+            return 0
+
+        size = sum(size for _, size in files.values())
+        try:
+            with self._redis.pipeline(transaction=False) as pipe:
+                pipe.hdel(self.files_key, *files)
+                if count:
+                    pipe.hincrby(self.meta_key, 'count', -count)
+                if size:
+                    pipe.hincrby(self.meta_key, 'size', -size)
+                pipe.execute()
+        finally:
+            for filename, _ in files.values():
+                self._disk.remove(filename)
+        return size
+
+    def _purge_stale(self, keys):
+        """Recheck expired keys and release only the slots we actually removed."""
+        if not keys:
+            return 0, 0
+
+        with self._redis.pipeline(transaction=False) as pipe:
+            for rkey in keys:
+                pipe.hget(self.files_key, rkey)
+                pipe.exists(rkey)
+            results = iter(pipe.execute())
+
+        candidates = {}
+        for rkey in keys:
+            data, exists = next(results), next(results)
+            if not exists:
+                candidates[rkey] = data
+        if not candidates:
+            return 0, 0
+
+        with self._redis.pipeline(transaction=False) as pipe:
+            for rkey in candidates:
+                pipe.zrem(self.index_key, rkey)
+            removed = pipe.execute()
+
+        files = {
+            rkey: _loads(candidates[rkey])
+            for rkey, deleted in zip(candidates, removed)
+            if deleted and candidates[rkey] is not None
+        }
+        count = sum(removed)
+        return count, self._release(count, files)
+
+    def _delete_records(self, records):
+        """Remove a batch, keeping per-entry DEL results for racing callers."""
+        if not records:
+            return 0
+        if len(records) == 1:
+            deleted = [self._redis.delete(next(iter(records)))]
+        else:
+            with self._redis.pipeline(transaction=False) as pipe:
+                for rkey in records:
+                    pipe.delete(rkey)
+                deleted = pipe.execute()
+
+        keys = [rkey for rkey, ok in zip(records, deleted) if ok]
+        if keys:
+            removed = self._redis.zrem(self.index_key, *keys)
+            files = {
+                key: (records[key].filename, records[key].size)
+                for key in keys if records[key].filename is not None
+            }
+            self._release(removed, files)
+        return len(keys)
+
+    def delete(self, rkey, record):
+        return bool(self._delete_records({rkey: record}))
+
+    def remove_matching(self, matches, *, purge_stale=False):
+        """Return separate totals for deleted entries and stale index slots."""
+        deleted = purged = 0
+        records = self._maintenance_records(include_index=purge_stale)
+        for batch in _batches(records):
+            if purge_stale:
+                stale = [key for key, record in batch if record is None]
+                removed, _ = self._purge_stale(stale)
+                purged += removed
+            deleted += self._delete_records({
+                key: record for key, record in batch
+                if record is not None and matches(record)
+            })
+        return deleted, purged
+
+    def cull(self, size_limit, limit):
+        """Free only the excess disk bytes, in store-time order."""
+        excess = self.counter('size') - size_limit
+        count = offset = 0
+        while excess > 0:
+            members = self._redis.zrange(self.index_key, offset, offset + _BATCH_SIZE - 1)
+            if not members:
+                break
+            for rkey in members:
+                if not self._is_entry_key(rkey):
+                    self._redis.zrem(self.index_key, rkey)
+                    continue
+                record = self.get_record(rkey)
+                if record is None:
+                    _, freed = self._purge_stale([rkey])
+                    excess -= freed
+                    if excess <= 0:
+                        return count
+                elif not record.size:
+                    # Inline entries cannot release disk space. Only retained
+                    # members advance the offset in the shrinking sorted set.
+                    offset += 1
+                elif self.delete(rkey, record):
+                    count += 1
+                    excess -= record.size
+                    if excess <= 0 or count == limit:
+                        return count
+        return count
+
+    def check(self, check_record, fix):
+        """Compare bookkeeping with live records verified by the cache."""
+        with warnings.catch_warnings(record=True) as issues:
+            warnings.simplefilter('always')
+            scores = dict(self._redis.zrange(self.index_key, 0, -1, withscores=True))
+            files = self._redis.hgetall(self.files_key)
+            filenames = set()
+            count = size = 0
+
+            keys = dict.fromkeys(self.scan_keys())
+            for rkey, data, ttl in self._read_many(keys, with_ttl=True):
+                record = check_record(rkey, data, ttl, fix)
+                if record is None:
+                    continue
+
+                count += 1
+                size += record.size
+                if scores.pop(rkey, None) != record.store_time:
+                    warnings.warn('wrong or missing index score: %r' % rkey)
+                    if fix:
+                        self._redis.zadd(self.index_key, {rkey: record.store_time})
+                if record.filename is not None:
+                    filenames.add(record.filename)
+                    expected = _dumps([record.filename, record.size])
+                    if files.pop(rkey, None) != expected:
+                        warnings.warn('wrong or missing file reference: %r' % rkey)
+                        if fix:
+                            self._redis.hset(self.files_key, rkey, expected)
+
+            for rkey in scores:
+                warnings.warn('stale index member: %r' % rkey)
+                if fix:
+                    self._redis.zrem(self.index_key, rkey)
+            for rkey in files:
+                warnings.warn('stale file reference: %r' % rkey)
+                if fix:
+                    self._redis.hdel(self.files_key, rkey)
+
+            for field, expected in (('count', count), ('size', size)):
+                try:
+                    actual = self.counter(field)
+                except ValueError:
+                    actual = None
+                if actual != expected:
+                    warnings.warn('wrong %s: %r != %d' % (field, actual, expected))
+                    if fix:
+                        self._redis.hset(self.meta_key, field, expected)
+
+            self._disk._check_files(filenames, fix)
+            return issues

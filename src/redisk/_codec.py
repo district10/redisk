@@ -1,5 +1,7 @@
 """MessagePack encoding and typed Redis keys shared by Cache and Disk."""
 
+from typing import Any, NamedTuple, Optional
+
 import msgpack
 
 
@@ -86,3 +88,22 @@ def _decode_key(encoded):
         return float(payload), True
     assert tag == b'm'
     return payload, False
+
+
+class Record(NamedTuple):
+    """The seven fields are stored as an array in this order, including in 0.2."""
+
+    store_time: float
+    expire_time: Optional[float]
+    tag: Any
+    size: int
+    mode: int
+    filename: Optional[str]
+    value: Any
+
+    def pack(self):
+        return _dumps(list(self))
+
+    @classmethod
+    def unpack(cls, data):
+        return cls(*_loads(data))
