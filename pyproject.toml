@@ -48,6 +48,7 @@ packages = ["src/redisk"]
 include = [
     "src/redisk",
     "tests",
+    "benchmarks",
     "README.md",
     "LICENSE",
     "NOTICE",

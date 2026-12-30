@@ -218,6 +218,14 @@ database. Tests use unique prefixes and remove their own keys.
 $ REDISK_TEST_REDIS_URL=redis://localhost:6666/0 pytest
 ```
 
+To compare two revisions, run the same benchmark script against each
+installation on an idle test server. It reports median latency across
+five rounds for inline operations, maintenance and 256 KiB files.
+
+```console
+$ REDISK_TEST_REDIS_URL=redis://localhost:6666/0 python benchmarks/cache.py
+```
+
 ## License
 
 Apache 2.0. Derived from
