@@ -1,237 +1,218 @@
 # redisk
 
-Redis (or [Kvrocks](https://github.com/apache/kvrocks)) backed cache with
-local disk offload for large values.
+`redisk` stores small cache values in Redis or
+[Kvrocks](https://github.com/apache/kvrocks) and offloads large values to
+local files. It is derived from
+[python-diskcache](https://github.com/grantjenks/python-diskcache).
 
-`redisk` is derived from
-[python-diskcache](http://www.grantjenks.com/docs/diskcache/). The design is
-the same — small values live in the key/value store, large values are
-offloaded to files on local disk — but the SQLite key/value store is replaced
-by Redis:
+* A default `get()` needs one Redis `GET`, including for a file-backed value.
+  Reads leave the TTL and eviction order unchanged. Enabling statistics
+  adds one `HINCRBY` per hit or miss.
+* Redis expires every entry. Run `expire()` periodically to reclaim the files
+  and bookkeeping left behind by server-side expiry.
+* The cache uses ordinary Redis commands and non-transactional pipelines.
+  It requires no Lua scripts or background worker.
 
-* Only simple Redis commands are used: `GET`, `SET` (with `PX`/`NX`), `DEL`,
-  `EXISTS`, `PTTL`, `SCAN`, plus hash (`HINCRBY`/`HGET`/`HSET`) and sorted-set
-  (`ZADD`/`ZRANGE`/`ZREM`) commands for bookkeeping.
-* **No Lua scripts.**
-* **Reads never write**: `get` is a single `GET`. No TTL refresh, no access
-  time/count updates on lookup.
-* Expiry uses native server-side TTLs (`SET ... PX`), which Kvrocks supports
-  natively.
-
-## Installation
+## Quickstart
 
 ```console
 $ pip install redisk
 ```
 
-For development and testing:
-
-```console
-$ pip install -e '.[test]'
-```
-
-## Quickstart
-
 ```python
 from redisk import Cache
 
-cache = Cache(
-    redis_conn_url='redis://localhost:6666/0',  # your Redis/Kvrocks URL
-    offload_folder='/var/cache/myapp',          # where large values go
-    size_limit=2**30,                           # 1 GiB disk budget (default)
-    default_ttl=86400,                          # default 1 day instead of 7
-)
+with Cache(
+    redis_conn_url='redis://localhost:6379/0',
+    offload_folder='/var/cache/myapp',
+    prefix='myapp',
+    size_limit=2**30,
+    default_ttl=86400,
+) as cache:
+    cache['key'] = 'small value'
+    cache['blob'] = b'x' * 2**20
+    cache.set('session', {'user': 42}, expire=3600, tag='sessions')
 
-cache['key'] = 'small value'        # stored inside Redis
-cache['blob'] = b'x' * 2**20        # offloaded to a file (>= 32 KiB)
-print(cache['key'])
+    assert cache['key'] == 'small value'
+    with cache.read('blob') as reader:
+        assert reader.read(4) == b'xxxx'
 
-cache.set('session', {'user': 42}, expire=3600)  # native Redis TTL
-cache.close()
+    cache.expire()
 ```
 
-**Every entry has a TTL.** When `expire` is not given, entries use the cache's
-`default_ttl` (constructor argument, default `redisk.MAX_TTL_SECS` = 7 days),
-and larger `expire` values are clamped to `MAX_TTL_SECS`. Nothing is stored
-permanently — neither in Redis nor on disk.
+**Use a dedicated, trusted directory for each namespace.** All clients of
+one cache must share its directory, Redis prefixes and serialization settings.
+Repair removes unreferenced files anywhere under that directory. Keep
+unrelated files and other caches outside it.
 
-The constructor takes these main parameters:
+## Upgrading from 0.2.0
 
-| Parameter          | Meaning                                                        |
-|--------------------|----------------------------------------------------------------|
-| `redis_conn_url`   | Redis/Kvrocks connection URL, **or** an existing client object |
-| `offload_folder`   | Local directory for offloaded value files                      |
-| `size_limit`       | Capacity limit in bytes for the offload folder (default 1 GiB) |
-| `prefix`           | Redis key namespace (default `'redisk'`)                       |
-| `cache_key_prefix` | Explicit prefix for cache entry keys (default `{prefix}:cache:`)|
-| `default_ttl`      | Default TTL in seconds when `expire` is not given (default 7 d)|
+The entry keys and seven-field MessagePack records keep their existing
+format. The new `{prefix}:files` hash lets the cache find files after Redis
+expires an entry.
 
-Use distinct, non-overlapping entry prefixes and a separate `prefix` for
-each cache sharing a server. An explicit `cache_key_prefix` must be a
-non-empty string or bytes. Glob characters in prefixes are literal.
+1. Verify that `{prefix}:files` is available and the offload directory
+   belongs exclusively to this cache.
+2. Pause writes and upgrade all writers. Open the cache with its existing
+   prefixes, directory and disk settings.
+3. Run `cache.check()` and review its returned warnings. Missing file
+   references in the new hash are expected for older offloads.
+4. Run `cache.check(fix=True)` once to populate the hash and reconcile the
+   index and counters. **This also deletes invalid entries and unreferenced
+   files.** Inspect `cache.check()` again before resuming writes.
 
-Additional keyword arguments mirror diskcache's settings: `statistics`,
-`eviction_policy`, `cull_limit`, `disk_min_file_size` (default 32 KiB), and
-`disk_pickle_protocol`.
+Older pickled `Cache` instances omitted custom entry prefixes and default
+TTLs. Recreate those instances with the original options if needed.
 
-Passing an existing client (anything with the `redis.Redis` interface, e.g.
-`fakeredis.FakeStrictRedis()`) instead of a URL is supported; the client must
-use `decode_responses=False` (the default) and is left open on `close()`.
+## Configuration
 
-## How it works
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `redis_conn_url` | `redis://localhost:6379/0` | Connection URL or a redis-py compatible client |
+| `offload_folder` | New temporary directory | Directory shared by the clients of one cache |
+| `prefix` | `'redisk'` | Namespace for bookkeeping and the default entry prefix |
+| `cache_key_prefix` | `{prefix}:cache:` | Literal non-empty string or bytes prefix for entries |
+| `default_ttl` | 7 days | Lifetime in seconds when `expire` is omitted |
+| `disk` | `Disk` | Storage class, also accepts `JSONDisk` or a `Disk` subclass |
+| `disk_min_file_size` | 32 KiB | Offload threshold in encoded bytes |
+| `size_limit` | 1 GiB | Target for the total size of offloaded files |
+| `eviction_policy` | `'least-recently-stored'` | Evict oldest stored files first, or use `'none'` |
+| `cull_limit` | 10 | Maximum live entries evicted automatically per write |
+| `statistics` | Disabled | Track cache hits and misses |
 
-### Storage layout
+The Redis client must return bytes (`decode_responses=False`). The cache
+closes clients it creates from a URL. An existing client stays open after
+`close()` or context manager exit. Closing a cache leaves its files in place.
 
-Each cache entry is a single Redis key under the namespace
-`{prefix}:cache:{typed-key}` holding a msgpack-encoded record:
+Use a different `prefix` for each cache sharing a Redis database. Reserve
+the entire entry prefix, choose non-overlapping prefixes and keep them
+separate from bookkeeping keys. Glob characters in prefixes are literal.
+An empty or filesystem-root offload path is rejected.
 
-```
+## Lifetime and disk use
+
+`set()` and `add()` use `SET ... PX` with a minimum TTL of one millisecond.
+`expire=None` selects `default_ttl`. The maximum lifetime is
+`redisk.MAX_TTL_SECS` (seven days). `touch(key)` resets the TTL to the
+default. An explicit `touch(key, expire=0)` deletes the entry.
+`incr()` and `decr()` preserve an existing entry's remaining TTL and tag.
+
+Redis removes an expired entry immediately from lookups. Its file and
+bookkeeping can remain until maintenance or reuse of the key. As a result,
+`len(cache)` and `volume()` are estimates. `volume()` counts file payload
+bytes only. Redis or Kvrocks manages its own memory and storage.
+
+| Operation | Effect |
+| --- | --- |
+| `expire()` | Remove expired records, stale index entries and their tracked files |
+| `cull()` | Run expiry first, then evict file-backed entries until the disk target is met |
+| `evict(tag)` | Remove live entries carrying the tag |
+| `clear()` | Remove all live entries and reclaim tracked expired files, keeping hit and miss counts |
+| `check()` | Return warnings about records, TTLs, index scores, references, counters and files |
+| `check(fix=True)` | Repair bookkeeping, discard invalid records and clean the directory with writers stopped |
+
+Automatic eviction runs after writes above `size_limit`. It skips inline
+values and stops at the target or `cull_limit`, so the limit is a soft
+budget. Use `cull_limit=0` for manual eviction with `cull()`. The
+`'none'` policy disables size-based eviction while retaining expiry.
+
+Routine maintenance batches Redis requests. Full scans for `expire()`,
+`evict()`, `clear()` and `check()` keep a deduplicated key snapshot in
+memory, so memory use grows with the number and length of keys. Repair
+checks record structure and file sizes without verifying file contents.
+
+## Storage and serialization
+
+Entry keys consist of `cache_key_prefix` followed by a type tag and the
+encoded Python key. Each value in Redis is a MessagePack array.
+
+```text
 (store_time, expire_time, tag, size, mode, filename, value)
 ```
 
-* Small values (`< disk_min_file_size`) are stored inline in the record.
-* Large values are written to randomly named files below `offload_folder`
-  (two levels of sub-directories, like diskcache) and the record stores the
-  relative `filename` and byte `size`.
+The default `Disk` supports `None`, booleans, integers from `-2**63` through
+`2**64 - 1`, floats, strings, bytes, lists, dictionaries and tuples. Tuples
+round-trip through a MessagePack extension. Unsupported objects raise
+`TypeError`. Encode them to bytes before storing. Reading a cache entry
+never unpickles data.
 
-Use a dedicated, trusted directory per cache namespace. All processes
-sharing a cache must see the same directory. Stored file names must be
-relative to that directory and must not traverse symlinks. Repair can
-remove unreferenced files, so keep unrelated files out of this directory.
+* Text uses UTF-8 and preserves line endings. Bytes, text and MessagePack
+  payloads at or above the threshold go to files. Signed 64-bit integers
+  and floats stay inline.
+* `set(key, binary_stream, read=True)` streams directly to a file. For
+  file-backed binary values, `read(key)` and `get(key, read=True)` return
+  an open binary handle. Close it after use. Inline values, text and
+  MessagePack objects return their usual decoded values with `Disk`.
+* `JSONDisk` uses JSON and zlib for keys and values. Configure compression
+  with `disk_compress_level`. The `read=True` path bypasses JSON conversion
+  and exposes the stored bytes or binary file. Tags still use MessagePack.
+* Custom `Disk` subclasses receive `disk_` options with the prefix removed.
+  Generate a fresh relative filename for each write. Paths through symlinks
+  or outside the cache directory are rejected.
 
-The cache keeps three bookkeeping keys.
+Each namespace reserves three additional Redis keys.
 
-* `{prefix}:meta` — a hash with `count`, `size`, `hits`, `misses` counters.
-* `{prefix}:index` — a sorted set of entry keys scored by `store_time`,
-  used for least-recently-stored eviction.
-* `{prefix}:files` — a hash mapping each file-backed entry key to its
-  MessagePack-encoded filename and size. This lets maintenance reclaim
-  files even after Redis expires the corresponding entries.
+| Key | Redis type | Purpose |
+| --- | --- | --- |
+| `{prefix}:meta` | Hash | Entry count, offloaded bytes, hits and misses |
+| `{prefix}:index` | Sorted set | Entry keys scored by store time |
+| `{prefix}:files` | Hash | File-backed entry keys mapped to MessagePack pairs of relative filename and size |
 
-### Serialization
+The Redis commands used for data and maintenance are `GET`, `SET` (with
+`PX`, `NX`, `XX` and optionally `GET`), `EXISTS`, `DEL`, `PTTL`, `SCAN`,
+`HGET`, `HSET`, `HINCRBY`, `HDEL`, `HGETALL`, `HSCAN`, `ZADD`, `ZSCORE`,
+`ZRANGE` and `ZREM`. On servers that reject the `GET` option of `SET`,
+overwrites fall back to separate `GET` and `SET` commands.
 
-**Everything written to Redis is bytes, and serialization is always
-[msgpack](https://msgpack.org/) — never pickle.** Keys, values, and tags
-must be msgpack-native types: `None`, `bool`, `int` (64-bit), `float`,
-`str`, `bytes`, `list`, `dict`, and `tuple` (preserved via a msgpack
-extension type, so tuples round-trip as tuples). Anything else — custom
-objects, integers outside the 64-bit range — raises `TypeError`; encode
-such data to `bytes` yourself before storing.
+## Concurrency and recovery
 
-`str`/`bytes`/`int`/`float` keys are used as-is; other keys are
-msgpack-encoded. `str` and `bytes` values are stored raw (text/binary);
-other supported values are msgpack-encoded. `memoize(typed=True)` encodes
-argument types as their qualified name strings, so typed keys keep working
-(but iterating such keys yields the type *name*, not the type object).
+`add()` uses atomic `SET ... NX` for the entry. Publishing a record, updating
+bookkeeping and removing files are separate operations. Concurrent updates
+to one key can lose changes, particularly for `incr()`, `decr()`, `touch()`
+and `pop()`. Serialize these operations in your application when necessary.
 
-Serialization is pluggable via the `disk` parameter: `Disk` (default,
-msgpack) or `JSONDisk` (JSON + zlib), or your own subclass — same protocol
-as diskcache.
-
-### Expiry
-
-`set(key, value, expire=seconds)` maps to `SET key record PX ms`. Expired
-entries disappear automatically on the server side; `get` stays a pure `GET`.
-
-Every entry carries a TTL: `expire=None` falls back to the cache's
-`default_ttl` (default `MAX_TTL_SECS` = 7 days), and `expire` values larger
-than `MAX_TTL_SECS` are clamped to it. There is no permanent storage.
-
-### Eviction and the disk limit
-
-`size_limit` bounds the total size of **offloaded files** (inline values live
-in Redis and are not counted — Redis/Kvrocks manages its own capacity). After
-every write, if `volume()` exceeds `size_limit`, the oldest file-backed
-entries are evicted until the excess is gone or `cull_limit` is reached.
-The default policy is `'least-recently-stored'`. Set `cull_limit=0` to run
-eviction manually with `cache.cull()`, or `eviction_policy='none'` to
-disable size-based eviction entirely.
-
-### When is the disk cleaned?
-
-Offloaded value files are removed **immediately** when their entry is:
-
-* overwritten by `set` (the old file is deleted after the new record is set),
-* deleted via `delete` / `del cache[key]` / `pop`,
-* removed by `evict(tag)`, `clear()`, or eviction (`cull()` / automatic cull
-  on writes when over `size_limit`),
-* removed by `expire()` for records whose expire time has passed but which
-  still exist (e.g. clock skew).
-
-**Server-side TTL expiry** removes the Redis entry only. Run `expire()`
-periodically to release its file, index slot and disk budget. `cull()`
-and `clear()` also reclaim expired files, as does reusing an expired key.
-No background worker runs in the cache.
-
-**Upgrading from 0.2.0** keeps the same entry keys and record format.
-After upgrading all writers, pause writes and run `check(fix=True)` once
-to populate the file hash for existing entries and remove orphans.
-Run it again if a failed write leaves Redis and disk out of sync.
-Use `check()` without `fix` to inspect warnings first.
-
-Empty sub-directories are removed together with their last file (the
-`offload_folder` root itself is always kept).
-
-### Consistency caveats
-
-`redisk` uses simple commands. Redis updates and filesystem operations
-are separate, so concurrent writes and failures can leave stale metadata.
-
-* `add` uses atomic `SET ... NX` for the entry. The file, index and
-  counters are updated separately.
-* `incr`, `decr`, `touch`, and `pop` read before writing or deleting.
-  Concurrent updates to the same key can lose changes.
-* `len(cache)` and `volume()` include server-expired entries until cleanup.
-  Use `expire()` for routine cleanup and `check(fix=True)` for recovery.
-  Run repair with writers stopped to avoid removing newly staged files.
+A failed request may have reached Redis. An interrupted write or a
+concurrent cleanup can leave stale references, incorrect totals or orphan
+files. A missing file is a cache miss even when `key in cache` still sees
+the Redis entry. Use `check()` to inspect the cache and pause writers before
+running `check(fix=True)`, which can otherwise remove files staged by a
+writer.
 
 ## API summary
 
-Mapping-style: `cache[key]`, `cache[key] = value`, `del cache[key]`,
-`key in cache`, `len(cache)`, `iter(cache)`, `reversed(cache)`.
-
-Methods (see docstrings for details):
+Mapping operations include `cache[key]`, `cache[key] = value`,
+`del cache[key]`, `key in cache`, `len(cache)`, `iter(cache)` and
+`reversed(cache)`. Iteration follows Redis `SCAN` order and is unsorted.
 
 * `set(key, value, expire=None, read=False, tag=None)`
+* `add(key, value, expire=None, read=False, tag=None)`
 * `get(key, default=None, read=False, expire_time=False, tag=False)`
-* `add(key, value, expire=None, read=False, tag=None)` — atomic set-if-absent
-* `delete(key)`, `pop(key, ...)`, `touch(key, expire=None)`
-* `incr(key, delta=1, default=0)`, `decr(...)` — not atomic
-* `read(key)` — file handle for file-backed values
-* `evict(tag)`, `expire()`, `cull()`, `clear()`
-* `stats(enable=True, reset=False)`, `volume()`
-* `check(fix=False)` — consistency check and repair
+* `pop(key, default=None, expire_time=False, tag=False)`
+* `delete(key)`, `touch(key, expire=None)`, `read(key)`
+* `incr(key, delta=1, default=0)`, `decr(key, delta=1, default=0)`
+* `evict(tag)`, `expire(now=None)`, `cull()`, `clear()`, `check(fix=False)`
+* `stats(enable=True, reset=False)`, `volume()`, `iterkeys()`, `close()`
 * `memoize(name=None, typed=False, expire=None, tag=None, ignore=())`
-* `iterkeys()`, `close()`, context-manager support
 
-## Differences from diskcache
+`memoize(typed=True)` includes qualified type names in its keys. Keys
+returned by iteration can be used for lookup and removal. `expire=0` on
+the decorator allows lookups and skips storing new results.
 
-| diskcache                              | redisk                                        |
-|----------------------------------------|-----------------------------------------------|
-| SQLite k/v store                       | Redis/Kvrocks k/v store                       |
-| `Cache(directory)`                     | `Cache(redis_conn_url, offload_folder, ...)`  |
-| pickle serialization                   | msgpack only; keys/values/tags must be msgpack-native (tuple supported via ext type) |
-| Client-side expiry checks              | Native Redis TTLs; every entry has one (`MAX_TTL_SECS` default & cap) |
-| Transactions, `Timeout`, `retry` args  | Dropped (no multi-key atomicity without Lua)  |
-| LRU/LFU eviction (writes on read)      | Dropped by design; `none` / `least-recently-stored` only |
-| `push`/`pull`/`peek`/`peekitem` queues | Dropped                                       |
-| `FanoutCache`, `Deque`, `Index`, `DjangoCache`, recipes | Dropped              |
-| `volume()` = SQLite pages + files      | `volume()` = offloaded file bytes only        |
-| `incr`/`pop` atomic                    | Not atomic (documented)                       |
-| Settings persisted in SQLite           | Settings are constructor-only                 |
-| `iterkeys()` sorted                    | `iterkeys()` arbitrary order (SCAN)           |
+The diskcache transaction, timeout, retry, queue, fanout, Django and recipe
+APIs are outside the scope of this package. Settings are local to each
+cache instance. There are no read-based LRU or LFU policies.
 
 ## Testing
 
-Tests run against an in-process [fakeredis](https://github.com/cunla/fakeredis-py)
-by default — no server required:
+The default suite uses [fakeredis](https://github.com/cunla/fakeredis-py).
 
 ```console
 $ pip install -e '.[test]'
 $ pytest
 ```
 
-To run against a real Redis or Kvrocks server:
+Set `REDISK_TEST_REDIS_URL` to test against a disposable Redis or Kvrocks
+database. Tests use unique prefixes and remove their own keys.
 
 ```console
 $ REDISK_TEST_REDIS_URL=redis://localhost:6666/0 pytest

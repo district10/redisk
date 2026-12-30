@@ -100,8 +100,8 @@ class Disk:
     def store(self, value, read, key=UNKNOWN):
         """Convert `value` to fields size, mode, filename, and value.
 
-        Values smaller than `min_file_size` are returned inline (to be stored
-        inside the Redis record); larger values are written to files.
+        Compare encoded bytes with `min_file_size`. Binary streams always
+        use files. Signed 64-bit integers and floats always stay inline.
 
         :param value: value to convert
         :param bool read: True when value is file-like object
@@ -174,7 +174,7 @@ class Disk:
         :param int mode: value mode raw, binary, text, or msgpack
         :param str filename: filename of corresponding value
         :param value: inline value from the Redis record
-        :param bool read: when True, return an open file handle
+        :param bool read: return an open handle for file-backed binary values
         :return: corresponding Python value
         :raises: IOError if the value cannot be read
 

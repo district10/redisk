@@ -793,8 +793,7 @@ def test_constant():
 
 
 def test_memoize(cache):
-    # Values must fit in 64-bit integers (msgpack), so fib(1000) is out;
-    # fib(89) is the largest that fits.
+    # Keep the Fibonacci numbers within the MessagePack integer range.
     count = 90
 
     def fibiter(num):

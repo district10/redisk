@@ -1,18 +1,9 @@
-"""Core Redis and file backed cache API.
+"""Cache API backed by Redis or Kvrocks and local files.
 
-Derived from python-diskcache (diskcache/core.py) by Grant Jenks, with the
-SQLite key/value store replaced by Redis (or Kvrocks). Only simple Redis
-commands are used: GET, SET (with PX/NX), DEL, EXISTS, PTTL, SCAN, and
-hash/sorted-set commands for bookkeeping. No Lua scripts, and reads never
-update TTLs or access metadata.
-
-Large values are offloaded to files in a local directory, exactly like
-diskcache's ``Disk`` serialization.
-
-All data written to Redis is bytes. Serialization uses msgpack (never
-pickle): keys, values, tags, and the metadata record must be
-msgpack-serializable (None, bool, int, float, str, bytes, list, dict, and
-tuple, which is preserved via a msgpack extension type).
+Derived from python-diskcache (diskcache/core.py) by Grant Jenks.
+The default get uses one Redis GET. Optional statistics add a counter
+update. Expiry uses native TTLs, with explicit maintenance for files and
+bookkeeping. Entry records use MessagePack and never load pickled data.
 """
 
 import errno
@@ -38,24 +29,18 @@ from .disk import EmptyDirWarning as EmptyDirWarning
 from .disk import JSONDisk as JSONDisk
 from .disk import UnknownFileWarning as UnknownFileWarning
 
-# Maximum time-to-live for cache entries, in seconds. Every entry must have
-# a TTL: when `expire` is not given, MAX_TTL_SECS is used, and larger values
-# are clamped to it. Nothing is stored permanently, neither in Redis nor on
-# disk.
+# Upper bound on entry lifetime and the default when no TTL is configured.
 MAX_TTL_SECS = 7 * 24 * 60 * 60  # 7 days
 
 DEFAULT_SETTINGS = {
     'statistics': 0,  # False
     'eviction_policy': 'least-recently-stored',
-    'size_limit': 2**30,  # 1gb
+    'size_limit': 2**30,  # 1 GiB
     'cull_limit': 10,
-    'disk_min_file_size': 2**15,  # 32kb
+    'disk_min_file_size': 2**15,  # 32 KiB
 }
 
-# Eviction policies that do not require writes during reads. The
-# 'least-recently-used' and 'least-frequently-used' policies from diskcache
-# are intentionally unsupported: they update access metadata on every get,
-# which this package avoids by design.
+# Eviction order never changes on a read.
 EVICTION_POLICY = (
     'none',
     'least-recently-stored',
@@ -89,17 +74,12 @@ def args_to_key(base, args, kwargs, typed, ignore):
 
 
 class Cache:
-    """Redis and file backed cache.
+    """Store small values in Redis and offload large values to local files.
 
-    Each entry is a single Redis key holding a msgpack-encoded record with
-    the entry metadata and (for small values) the value itself. Values
-    larger than ``disk_min_file_size`` are written to files below
-    ``offload_folder`` and the record holds the filename instead.
-
-    Expiry uses native Redis TTLs (``SET ... PX``). Every entry has a TTL:
-    when `expire` is not given, ``MAX_TTL_SECS`` (7 days) is used, and larger
-    values are clamped to it. Nothing is stored permanently. Reads are a
-    single GET: they never update TTLs or access metadata.
+    Each entry has a native Redis TTL capped at seven days. The default
+    lifetime is configurable per instance. Run expire() periodically to
+    reclaim the files and index entries left after server-side expiry.
+    All clients of one namespace must share a dedicated offload directory.
     """
 
     def __init__(
@@ -124,8 +104,8 @@ class Cache:
         :param str prefix: namespace for all Redis keys used by this cache
             (default ``'redisk'``); use distinct prefixes to share one
             Redis/Kvrocks instance between caches
-        :param str cache_key_prefix: explicit prefix for individual cache
-            entry keys in Redis (default None, uses ``{prefix}:cache:``)
+        :param cache_key_prefix: non-empty str or bytes prefix for entry
+            keys in Redis (default None, uses ``{prefix}:cache:``)
         :param float default_ttl: default TTL in seconds for new entries
             when ``expire`` is not given (default None, uses MAX_TTL_SECS)
         :param disk: Disk type or subclass for serialization
@@ -397,8 +377,8 @@ class Cache:
 
         Similar to `set`, but only add to cache if key not present.
 
-        Operation is atomic (uses ``SET ... NX``). Only one concurrent add
-        operation for a given key will succeed.
+        Redis inserts the entry atomically with ``SET ... NX``. File creation
+        and bookkeeping are separate steps.
 
         When `read` is `True`, `value` should be a file-like object opened
         for reading in binary mode.
@@ -423,9 +403,8 @@ class Cache:
         If key is missing and default is None then raise KeyError. Else if
         key is missing and default is not None then use default for value.
 
-        Unlike diskcache, this operation is NOT atomic: it is implemented as
-        a GET followed by a SET (Lua scripts are intentionally not used).
-        Concurrent increments of the same key may lose updates.
+        Existing entries retain their tag and remaining TTL. The read and
+        write are separate, so concurrent increments can lose updates.
 
         :param key: key for item
         :param int delta: amount to increment (default 1)
@@ -453,10 +432,8 @@ class Cache:
         If key is missing and default is None then raise KeyError. Else if
         key is missing and default is not None then use default for value.
 
-        Unlike diskcache, this operation is NOT atomic (see :meth:`incr`).
-
-        Unlike Memcached, negative values are supported. Value may be
-        decremented below zero.
+        Concurrent decrements can lose updates (see :meth:`incr`).
+        Values may be decremented below zero.
 
         :param key: key for item
         :param int delta: amount to decrement (default 1)
@@ -497,8 +474,8 @@ class Cache:
 
         :param key: key for item
         :param default: value to return if key is missing (default None)
-        :param bool read: if True, return file handle to value
-            (default False)
+        :param bool read: return an open handle for file-backed binary
+            values (default False)
         :param bool expire_time: if True, return expire_time in tuple
             (default False)
         :param bool tag: if True, return tag in tuple (default False)
@@ -525,10 +502,12 @@ class Cache:
         return value
 
     def read(self, key):
-        """Return file handle value corresponding to `key` from cache.
+        """Open a file-backed binary value for reading.
+
+        With the default Disk, other values are returned as in get().
 
         :param key: key matching item
-        :return: file open for reading in binary mode
+        :return: binary file handle or the decoded value
         :raises KeyError: if key is not found
 
         """
@@ -551,8 +530,8 @@ class Cache:
 
         If `key` is missing, return `default`.
 
-        Unlike diskcache, this operation is NOT atomic: it is implemented as
-        a GET followed by a DEL (Lua scripts are intentionally not used).
+        The read and deletion are separate operations. A concurrent
+        write can change the value between them.
 
         :param key: key for item
         :param default: value to return if key is missing (default None)
@@ -707,8 +686,9 @@ class Cache:
     def check(self, fix=False):
         """Check Redis records, the store-time index, counters and files.
 
-        Returns a list of warnings. Only `fix=True` changes data. Run repair
-        with writers stopped and a dedicated directory for this namespace.
+        Return a list of warnings. With `fix=True`, repair bookkeeping and
+        delete invalid entries and unreferenced files anywhere under the
+        cache directory. Stop writers first and use a dedicated directory.
         """
         self._disk._check_directory()
         return self._index.check(self._check_record, fix)
@@ -716,10 +696,9 @@ class Cache:
     def evict(self, tag):
         """Remove items with matching `tag` from cache.
 
-        Removing items is an iterative process: all entries are scanned and
-        matching items are removed.
+        Scan all entries and remove matching items in batches.
 
-        :param str tag: tag identifying items
+        :param tag: tag identifying items
         :return: count of items removed
 
         """
@@ -731,8 +710,8 @@ class Cache:
 
         Expiry is normally enforced by the server-side Redis TTL. This
         method removes records whose expire time has passed but which still
-        exist (for example due to clock skew), and purges stale store-time
-        index members left behind by TTL-expired keys.
+        exist (for example due to clock skew). It also releases tracked
+        files and index slots left behind by server-side expiry.
 
         :param float now: current time (default None, ``time.time()`` used)
         :return: count of items removed
@@ -748,10 +727,10 @@ class Cache:
         return deleted + purged
 
     def cull(self):
-        """Cull items from cache until volume is less than size limit.
+        """Expire entries and bring disk use down to the configured target.
 
-        Expired items are removed first, then items are evicted oldest
-        stored first (unless the eviction policy is 'none').
+        Unless the policy is 'none', evict file-backed entries in store-time
+        order. Manual eviction ignores the per-write cull limit.
 
         :return: count of items removed
 
@@ -762,10 +741,10 @@ class Cache:
     def clear(self):
         """Remove all items from cache.
 
-        Removing items is an iterative process. In each iteration, a subset
-        of items is removed. Concurrent writes may occur between iterations.
+        Remove a snapshot of keys in batches and reclaim tracked expired
+        files. Concurrent writes may occur between batches.
 
-        :return: count of items removed
+        :return: count of live entries removed
 
         """
         deleted, _ = self._index.remove_matching(lambda record: True, purge_stale=True)
@@ -774,8 +753,7 @@ class Cache:
     def iterkeys(self):
         """Iterate cache keys.
 
-        Unlike diskcache, keys are yielded in arbitrary (Redis SCAN) order,
-        not sorted order.
+        Keys follow the arbitrary order of Redis SCAN.
 
         :return: iterator of cache keys
 
@@ -819,8 +797,8 @@ class Cache:
     def volume(self):
         """Return estimated total size of offloaded value files on disk.
 
-        Unlike diskcache, this only counts offloaded value files; small
-        values live in Redis and are not counted.
+        Counts only file payload bytes. Expired entries can still contribute
+        to the estimate until maintenance runs.
 
         :return: size in bytes
 
