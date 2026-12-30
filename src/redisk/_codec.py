@@ -15,11 +15,17 @@ _EXT_TUPLE = 1  # tuple, preserved as tuple on decode
 _EXT_TYPE = 2  # type object, stored as 'module.qualname' (memoize typed=True)
 
 
+class _TypeName(str):
+    """A displayed type name that re-encodes with the original extension tag."""
+
+
 def _msgpack_default(obj):
     if isinstance(obj, tuple):
         return msgpack.ExtType(_EXT_TUPLE, _dumps(list(obj)))
     if isinstance(obj, type):
-        return msgpack.ExtType(_EXT_TYPE, full_name(obj).encode('utf-8'))
+        obj = _TypeName(full_name(obj))
+    if isinstance(obj, _TypeName):
+        return msgpack.ExtType(_EXT_TYPE, obj.encode('utf-8'))
     raise TypeError(
         'cannot msgpack-encode object of type %r; keys, values, and tags'
         ' must be msgpack-native (None, bool, int, float, str, bytes,'
@@ -32,9 +38,9 @@ def _msgpack_ext_hook(code, data):
     if code == _EXT_TUPLE:
         return tuple(_loads(data))
     if code == _EXT_TYPE:
-        # Lossy by design: the qualified name string. Encoding is
-        # deterministic, so memoize(typed=True) keys keep working.
-        return data.decode('utf-8')
+        # Never import a type named in the cache. Preserve its wire tag so
+        # an iterated memo key can be used for lookup and invalidation.
+        return _TypeName(data.decode('utf-8'))
     return msgpack.ExtType(code, data)
 
 

@@ -10,7 +10,7 @@ import stat
 import warnings
 import zlib
 
-from ._codec import _dumps, _loads
+from ._codec import _dumps, _loads, full_name
 
 MODE_NONE = 0
 MODE_RAW = 1
@@ -337,8 +337,14 @@ class JSONDisk(Disk):
         self.compress_level = compress_level
         super().__init__(directory, **kwargs)
 
+    @staticmethod
+    def _json_key_default(obj):
+        if isinstance(obj, type):
+            return full_name(obj)
+        raise TypeError('cannot JSON-encode key of type %r' % type(obj).__name__)
+
     def put(self, key):
-        json_bytes = json.dumps(key).encode('utf-8')
+        json_bytes = json.dumps(key, default=self._json_key_default).encode('utf-8')
         data = zlib.compress(json_bytes, self.compress_level)
         return super().put(data)
 

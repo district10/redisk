@@ -61,6 +61,7 @@ EVICTION_POLICY = (
     'least-recently-stored',
 )
 
+
 def args_to_key(base, args, kwargs, typed, ignore):
     """Create cache key out of function arguments.
 
@@ -72,21 +73,17 @@ def args_to_key(base, args, kwargs, typed, ignore):
     :return: cache key tuple
 
     """
-    args = tuple(arg for index, arg in enumerate(args) if index not in ignore)
+    if ignore:
+        args = tuple(arg for index, arg in enumerate(args) if index not in ignore)
     key = base + args + (None,)
-
+    items = ()
     if kwargs:
-        kwargs = {key: val for key, val in kwargs.items() if key not in ignore}
-        sorted_items = sorted(kwargs.items())
-
-        for item in sorted_items:
-            key += item
+        items = sorted((k, v) for k, v in kwargs.items() if k not in ignore)
+        key += tuple(part for item in items for part in item)
 
     if typed:
         key += tuple(type(arg) for arg in args)
-
-        if kwargs:
-            key += tuple(type(value) for _, value in sorted_items)
+        key += tuple(type(value) for _, value in items)
 
     return key
 
