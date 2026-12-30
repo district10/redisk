@@ -334,8 +334,8 @@ class Cache:
 
         # After SET succeeds, bookkeeping failures must never remove the
         # published file. check(fix=True) can reconcile the index and totals.
-        self._index.store(rkey, record, old)
-        self._cull(self.cull_limit)
+        volume = self._index.store(rkey, record, old)
+        self._cull(self.cull_limit, volume)
         return True
 
     def set(self, key, value, expire=None, read=False, tag=None):
@@ -366,10 +366,10 @@ class Cache:
         """
         self.set(key, value)
 
-    def _cull(self, limit):
+    def _cull(self, limit, volume):
         if self.eviction_policy == 'none' or (limit is not None and limit <= 0):
             return 0
-        return self._index.cull(self.size_limit, limit)
+        return self._index.cull(self.size_limit, limit, volume)
 
     def touch(self, key, expire=None):
         """Touch `key` in cache and update `expire` time.
@@ -754,7 +754,8 @@ class Cache:
         :return: count of items removed
 
         """
-        return self.expire() + self._cull(None)
+        expired = self.expire()
+        return expired + self._cull(None, self.volume())
 
     def clear(self):
         """Remove all items from cache.

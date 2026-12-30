@@ -264,3 +264,19 @@ def test_delayed_overwrite_keeps_the_latest_file_reference(
     assert cache.expire() == 1
     assert cache.volume() == 0
     assert cache.check() == []
+
+
+def test_regular_writes_do_not_requery_size_after_updating_index(
+    cache, redis_client, monkeypatch
+):
+    def unexpected_read(*args, **kwargs):
+        pytest.fail('separate HGET for write-side budget check')
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(redis_client, 'hget', unexpected_read)
+        cache['key'] = 'first'
+        cache['key'] = 'second'
+        cache['key'] = b'x' * cache.disk_min_file_size
+        cache['key'] = 'inline again'
+    assert cache.volume() == 0
+    assert cache.check() == []

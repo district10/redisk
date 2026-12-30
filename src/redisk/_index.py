@@ -93,11 +93,11 @@ class Index:
             pipe.zscore(self.index_key, rkey)
             pipe.hget(self.files_key, rkey)
             pipe.zadd(self.index_key, {rkey: record.store_time})
-            score, file_info, added = pipe.execute()
+            pipe.hget(self.meta_key, 'size')
+            score, file_info, added, volume = pipe.execute()
+        volume = int(volume or 0)
 
-        if added:
-            self.increment('count')
-        elif old is None or score != old.store_time:
+        if not added and (old is None or score != old.store_time):
             # The index did not describe our predecessor. Distinguish an
             # expired or replayed entry from a later writer that finished
             # indexing before our SET reply arrived.
@@ -106,7 +106,7 @@ class Index:
                 current.store_time != record.store_time or current.filename != record.filename
             ):
                 self._redis.zadd(self.index_key, {rkey: current.store_time})
-                return
+                return volume
 
         # Only subtract bytes actually accounted for in the index. An
         # overlapping SET may have replaced an unindexed intermediate file.
@@ -118,13 +118,23 @@ class Index:
         elif old is not None and score == old.store_time:
             old_size = old.size  # File written before the file hash existed.
 
-        if record.filename is not None:
-            data = _dumps([record.filename, record.size])
-            self._redis.hset(self.files_key, rkey, data)
-        elif file_info is not None:
-            self._redis.hdel(self.files_key, rkey)
-        if record.size != old_size:
-            self.increment('size', record.size - old_size)
+        delta = record.size - old_size
+        if not added and not delta and record.filename is None and file_info is None:
+            return volume
+
+        with self._redis.pipeline(transaction=False) as pipe:
+            if added:
+                pipe.hincrby(self.meta_key, 'count', 1)
+            if record.filename is not None:
+                data = _dumps([record.filename, record.size])
+                pipe.hset(self.files_key, rkey, data)
+            elif file_info is not None:
+                pipe.hdel(self.files_key, rkey)
+            if delta:
+                # HINCRBY returns the new total, avoiding a separate HGET.
+                pipe.hincrby(self.meta_key, 'size', delta)
+            results = pipe.execute()
+        return results[-1] if delta else volume
 
     def _release(self, count, files):
         """Reconcile a batch of removed index slots and their offloads."""
@@ -219,9 +229,9 @@ class Index:
             })
         return deleted, purged
 
-    def cull(self, size_limit, limit):
+    def cull(self, size_limit, limit, volume):
         """Free only the excess disk bytes, in store-time order."""
-        excess = self.counter('size') - size_limit
+        excess = volume - size_limit
         count = offset = 0
         while excess > 0:
             members = self._redis.zrange(
