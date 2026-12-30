@@ -204,7 +204,9 @@ def test_bulk_expiry_and_eviction_release_only_matching_files(cache, redis_clien
     assert cache.check() == []
 
 
-def test_reclaim_newer_expired_file_before_evicting_older_live_file(cache, redis_client):
+def test_reclaim_newer_expired_file_before_evicting_older_live_file(
+    cache, redis_client
+):
     blob = b'x' * cache.disk_min_file_size
     cache.size_limit = 2 * len(blob)
     cache['old'] = blob
@@ -249,7 +251,9 @@ def test_repair_with_paged_index_and_offload_references(
     assert cache.check() == []
 
 
-def test_lost_metadata_does_not_expose_negative_count_or_disk_usage(cache, redis_client):
+def test_lost_metadata_does_not_expose_negative_count_or_disk_usage(
+    cache, redis_client
+):
     cache['file'] = b'size' * cache.disk_min_file_size
     redis_client.delete(cache._meta_key)
     assert cache.delete('file')

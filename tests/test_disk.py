@@ -64,7 +64,9 @@ def test_portable_file_reads_preserve_payload_and_handle_name(cache, monkeypatch
                 assert handle.read() == value
 
 
-def test_file_creation_rejects_linked_subdirectory(redis_client, tmp_path, cache_prefix):
+def test_file_creation_rejects_linked_subdirectory(
+    redis_client, tmp_path, cache_prefix
+):
     class FixedDisk(Disk):
         def filename(self, key, value):
             return 'link/data', str(Path(self._directory, 'link', 'data'))
@@ -72,8 +74,11 @@ def test_file_creation_rejects_linked_subdirectory(redis_client, tmp_path, cache
     outside = tmp_path / 'other'
     outside.mkdir()
     cache = Cache(
-        redis_client, tmp_path / 'offload', prefix=cache_prefix,
-        disk=FixedDisk, disk_min_file_size=0,
+        redis_client,
+        tmp_path / 'offload',
+        prefix=cache_prefix,
+        disk=FixedDisk,
+        disk_min_file_size=0,
     )
     Path(cache.directory, 'link').symlink_to(outside, target_is_directory=True)
     with pytest.raises(OSError):

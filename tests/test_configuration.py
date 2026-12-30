@@ -37,7 +37,9 @@ def test_restore_legacy_cache_state(tmp_path):
         assert restored.default_ttl == MAX_TTL_SECS
 
 
-def test_positional_disk_from_before_custom_prefixes(redis_client, tmp_path, cache_prefix):
+def test_positional_disk_from_before_custom_prefixes(
+    redis_client, tmp_path, cache_prefix
+):
     with Cache(redis_client, tmp_path, cache_prefix, JSONDisk) as cache:
         assert isinstance(cache.disk, JSONDisk)
         assert cache.cache_key_prefix == (cache_prefix + ':cache:').encode()

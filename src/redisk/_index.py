@@ -68,7 +68,10 @@ class Index:
         start = 0
         while True:
             page = self._redis.zrange(
-                self.index_key, start, start + _INDEX_PAGE_SIZE - 1, withscores=withscores
+                self.index_key,
+                start,
+                start + _INDEX_PAGE_SIZE - 1,
+                withscores=withscores,
             )
             yield from page
             if len(page) < _INDEX_PAGE_SIZE:
@@ -280,7 +283,8 @@ class Index:
             removed = self._redis.zrem(self.index_key, *keys)
             files = {
                 key: (records[key].filename, records[key].size)
-                for key in keys if records[key].filename is not None
+                for key in keys
+                if records[key].filename is not None
             }
             self._release(removed, files)
         return len(keys)
@@ -297,10 +301,13 @@ class Index:
                 stale = [key for key, record in batch if record is None]
                 removed, _ = self._purge_stale(stale)
                 purged += removed
-            deleted += self._delete_records({
-                key: record for key, record in batch
-                if record is not None and matches(record)
-            })
+            deleted += self._delete_records(
+                {
+                    key: record
+                    for key, record in batch
+                    if record is not None and matches(record)
+                }
+            )
         return deleted, purged
 
     def cull(self, size_limit, limit, volume):
@@ -356,7 +363,9 @@ class Index:
         """Only a WRONGTYPE reply identifies a mistyped Redis key."""
         # Kvrocks includes an extra prefix on Redis type errors.
         message = str(exc).removeprefix('Invalid argument: ')
-        if not isinstance(exc, redis.ResponseError) or not message.startswith('WRONGTYPE'):
+        if not isinstance(exc, redis.ResponseError) or not message.startswith(
+            'WRONGTYPE'
+        ):
             raise exc
         warnings.warn('unexpected Redis type for %r' % key)
         if fix:

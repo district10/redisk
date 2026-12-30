@@ -22,8 +22,10 @@ def test_non_string_map_keys(cache, min_file_size):
 
 def test_read_existing_record_and_preserve_typed_key_format(cache, redis_client):
     # v0.2.0 used an array of seven fields and extension 1 for tuples.
-    key = cache.cache_key_prefix + b'm' + msgpack.packb(
-        msgpack.ExtType(1, msgpack.packb([1, 'x']))
+    key = (
+        cache.cache_key_prefix
+        + b'm'
+        + msgpack.packb(msgpack.ExtType(1, msgpack.packb([1, 'x'])))
     )
     redis_client.set(key, msgpack.packb([1.0, 2.0, 'tag', 0, 1, None, 42]), ex=60)
     assert cache.get((1, 'x'), tag=True) == (42, 'tag')

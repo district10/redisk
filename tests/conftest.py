@@ -49,7 +49,5 @@ def cache_prefix(redis_client):
 
 @pytest.fixture
 def cache(redis_client, tmp_path, cache_prefix):
-    with redisk.Cache(
-        redis_client, tmp_path / 'offload', prefix=cache_prefix
-    ) as cache:
+    with redisk.Cache(redis_client, tmp_path / 'offload', prefix=cache_prefix) as cache:
         yield cache

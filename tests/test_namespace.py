@@ -10,7 +10,9 @@ from redisk import Cache
     [('a*', 'abc'), ('b?', 'bb'), ('[cd]', 'c'), ('e\\f', 'ef')],
 )
 @pytest.mark.parametrize('explicit', [False, True])
-def test_literal_prefixes(redis_client, tmp_path, cache_prefix, literal, neighbor, explicit):
+def test_literal_prefixes(
+    redis_client, tmp_path, cache_prefix, literal, neighbor, explicit
+):
     def make_cache(name, directory):
         prefix = cache_prefix + name
         options = {}
@@ -57,7 +59,9 @@ def test_direct_keys_cannot_overwrite_bookkeeping_keys(
     redis_client, tmp_path, cache_prefix, reserved
 ):
     cache = Cache(
-        redis_client, tmp_path, prefix=cache_prefix + 'store',
+        redis_client,
+        tmp_path,
+        prefix=cache_prefix + 'store',
         cache_key_prefix=cache_prefix,
     )
     cache['safe'] = b'x' * cache.disk_min_file_size

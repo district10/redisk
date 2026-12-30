@@ -46,7 +46,9 @@ def test_result_shapes(cache, method, expire_time, tag):
 
 
 @pytest.mark.parametrize('method,default', [('delete', False), ('pop', None)])
-def test_losing_a_delete_race_is_a_miss(cache, redis_client, monkeypatch, method, default):
+def test_losing_a_delete_race_is_a_miss(
+    cache, redis_client, monkeypatch, method, default
+):
     cache['key'] = 42
     original = redis_client.delete
 

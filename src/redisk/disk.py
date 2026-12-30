@@ -79,10 +79,7 @@ class Disk:
             return key, True
         elif (
             (type_key is str)
-            or (
-                type_key is int
-                and -9223372036854775808 <= key <= 9223372036854775807
-            )
+            or (type_key is int and -9223372036854775808 <= key <= 9223372036854775807)
             or (type_key is float)
         ):
             return key, True
@@ -115,9 +112,7 @@ class Disk:
 
         """
         value_type = type(value)
-        if value_type is float or (
-            value_type is int and -(2**63) <= value < 2**63
-        ):
+        if value_type is float or (value_type is int and -(2**63) <= value < 2**63):
             return 0, MODE_RAW, None, value
 
         if value_type is bytes or value_type is str:
@@ -274,7 +269,9 @@ class Disk:
     def _open(self, filename, mode, **options):
         # Where available, combine link checks and opening in one syscall.
         if hasattr(os, 'O_NOFOLLOW_ANY'):
-            return open(self._join(filename), mode, opener=_open_without_links, **options)
+            return open(
+                self._join(filename), mode, opener=_open_without_links, **options
+            )
         return open(self._path(filename), mode, **options)
 
     def _new_file(self, key, value):
@@ -296,6 +293,7 @@ class Disk:
 
     def _check_files(self, filenames, fix):
         """Find orphans, pruning directories bottom-up without removing the root."""
+
         def onerror(error):
             raise error
 

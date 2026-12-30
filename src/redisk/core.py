@@ -139,7 +139,8 @@ class Cache:
             self._default_ttl = min(default_ttl, MAX_TTL_SECS)
 
         unknown = {
-            key for key in settings
+            key
+            for key in settings
             if key not in DEFAULT_SETTINGS and not key.startswith('disk_')
         }
         if unknown:
@@ -151,9 +152,7 @@ class Cache:
         self.size_limit = self._settings['size_limit']
         self.cull_limit = self._settings['cull_limit']
         if self.eviction_policy not in EVICTION_POLICY:
-            raise ValueError(
-                'eviction_policy must be one of %r' % (EVICTION_POLICY,)
-            )
+            raise ValueError('eviction_policy must be one of %r' % (EVICTION_POLICY,))
 
         if offload_folder is None:
             offload_folder = tempfile.mkdtemp(prefix='redisk-')
@@ -261,7 +260,9 @@ class Cache:
         self._redis.set(rkey, data, px=ttl)
         return previous
 
-    def _store(self, key, rkey, value, ttl, *, read=False, tag=None, old=None, nx=False):
+    def _store(
+        self, key, rkey, value, ttl, *, read=False, tag=None, old=None, nx=False
+    ):
         """Publish a value, retaining its file only if SET takes ownership.
 
         A missing ttl means update an existing counter with its remaining
@@ -393,8 +394,13 @@ class Cache:
 
         """
         return self._store(
-            key, self._rkey(key), value, self._ttl_ms(expire),
-            read=read, tag=tag, nx=True,
+            key,
+            self._rkey(key),
+            value,
+            self._ttl_ms(expire),
+            read=read,
+            tag=tag,
+            nx=True,
         )
 
     def incr(self, key, delta=1, default=0):
@@ -447,7 +453,9 @@ class Cache:
     def _fetch(self, record, read=False):
         if record is not None:
             try:
-                return self._disk.fetch(record.mode, record.filename, record.value, read)
+                return self._disk.fetch(
+                    record.mode, record.filename, record.value, read
+                )
             except OSError:
                 # A reader may race with deletion of the value file.
                 pass
@@ -646,7 +654,9 @@ class Cache:
             size = self._disk._check_size(record)
         except (ValueError, TypeError, OSError) as exc:
             if isinstance(exc, OSError) and exc.errno not in (
-                None, errno.ENOENT, errno.ENOTDIR
+                None,
+                errno.ENOENT,
+                errno.ENOTDIR,
             ):
                 # A transient filesystem error is not evidence of a bad entry.
                 raise
@@ -656,9 +666,13 @@ class Cache:
             return None
 
         if record.size != size:
-            warnings.warn('wrong file size for %r: %d != %d' % (rkey, size, record.size))
+            warnings.warn(
+                'wrong file size for %r: %d != %d' % (rkey, size, record.size)
+            )
 
-        invalid_ttl = ttl == -1 or ttl > MAX_TTL_SECS * 1000 or record.expire_time is None
+        invalid_ttl = (
+            ttl == -1 or ttl > MAX_TTL_SECS * 1000 or record.expire_time is None
+        )
         if invalid_ttl:
             warnings.warn('missing or invalid expiry for %r' % rkey)
 
@@ -786,9 +800,7 @@ class Cache:
         misses = self._index.counter('misses')
 
         if reset:
-            self._redis.hset(
-                self._meta_key, mapping={'hits': 0, 'misses': 0}
-            )
+            self._redis.hset(self._meta_key, mapping={'hits': 0, 'misses': 0})
 
         self.statistics = 1 if enable else 0
 
@@ -841,7 +853,9 @@ class Cache:
         # values of the public settings, which callers may have changed.
         settings = self._settings.copy()
         settings.update((name, getattr(self, name)) for name in DEFAULT_SETTINGS)
-        settings.update(cache_key_prefix=self._key_prefix, default_ttl=self._default_ttl)
+        settings.update(
+            cache_key_prefix=self._key_prefix, default_ttl=self._default_ttl
+        )
         return (
             self._redis_url,
             self._directory,

@@ -7,7 +7,7 @@ from threading import Barrier
 import pytest
 import redis
 
-from redisk import Cache, JSONDisk, MAX_TTL_SECS
+from redisk import MAX_TTL_SECS, Cache, JSONDisk
 
 
 @pytest.mark.parametrize('method', ['set', 'add'])
@@ -124,7 +124,9 @@ def test_touch_does_not_recreate_a_vanished_key(cache, redis_client, monkeypatch
 
 
 @pytest.mark.parametrize('remaining', [-2, -1, 0])
-def test_size_repair_never_writes_without_ttl(cache, redis_client, monkeypatch, remaining):
+def test_size_repair_never_writes_without_ttl(
+    cache, redis_client, monkeypatch, remaining
+):
     cache['key'] = b'x' * cache.disk_min_file_size
     with cache.read('key') as reader:
         path = Path(reader.name)
@@ -176,7 +178,9 @@ def test_slow_stream_replaces_the_value_live_at_publication(cache):
     assert cache.check() == []
 
 
-def test_delayed_bookkeeping_never_removes_a_newer_file(cache, redis_client, monkeypatch):
+def test_delayed_bookkeeping_never_removes_a_newer_file(
+    cache, redis_client, monkeypatch
+):
     original = redis_client.set
     newer = b'b' * cache.disk_min_file_size
 
@@ -356,7 +360,9 @@ def test_legacy_overwrite_reclaims_an_unobserved_predecessor(
     assert cache.check() == []
 
 
-def test_third_writer_arriving_during_index_correction(cache, redis_client, monkeypatch):
+def test_third_writer_arriving_during_index_correction(
+    cache, redis_client, monkeypatch
+):
     cache.disk.min_file_size = 4
     cache['key'] = b'initial'
     original_set = redis_client.set

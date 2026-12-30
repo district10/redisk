@@ -25,9 +25,10 @@ def run_round(client):
         times[name] = (time.perf_counter_ns() - start) / (1000 * count)
 
     try:
-        with tempfile.TemporaryDirectory() as folder, redisk.Cache(
-            client, folder, prefix=prefix
-        ) as cache:
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            redisk.Cache(client, folder, prefix=prefix) as cache,
+        ):
             measure('insert 1 KiB', 400, lambda i: cache.set(i, inline))
             measure('overwrite 1 KiB', 400, lambda i: cache.set(i, inline))
             measure('hit 1 KiB', 400, cache.get)
@@ -35,7 +36,9 @@ def run_round(client):
             measure('add 1 KiB', 200, lambda i: cache.add(i + 400, inline))
             assert len(cache) == 600
             measure('check 600 entries', 1, lambda _: cache.check())
-            measure('evict absent tag, 600 entries', 1, lambda _: cache.evict('missing'))
+            measure(
+                'evict absent tag, 600 entries', 1, lambda _: cache.evict('missing')
+            )
             measure('clear 600 entries', 1, lambda _: cache.clear())
             assert len(cache) == 0
             measure('write 256 KiB binary', 20, lambda i: cache.set(i, binary))
