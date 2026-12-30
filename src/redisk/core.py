@@ -165,7 +165,7 @@ class Cache:
             offload_folder = tempfile.mkdtemp(prefix='redisk-')
         directory = str(offload_folder)
         directory = op.expanduser(directory)
-        directory = op.expandvars(directory)
+        directory = op.realpath(op.expandvars(directory))
 
         self._directory = directory
 
@@ -852,10 +852,11 @@ class Cache:
                 record = self._unpack(data)
 
                 if record.filename is not None:
-                    full_path = op.join(self._directory, record.filename)
-
-                    if not op.exists(full_path):
-                        warnings.warn('file not found: %s' % full_path)
+                    try:
+                        full_path = self._disk._path(record.filename)
+                        real_size = op.getsize(full_path)
+                    except (OSError, ValueError) as exc:
+                        warnings.warn('file unavailable: %s' % exc)
 
                         if fix:
                             self._redis.delete(rkey)
@@ -863,8 +864,6 @@ class Cache:
                             continue
 
                     else:
-                        real_size = op.getsize(full_path)
-
                         if record.size != real_size:
                             message = 'wrong file size: %s, %d != %d'
                             args = full_path, real_size, record.size

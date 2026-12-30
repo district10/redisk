@@ -94,6 +94,11 @@ Each cache entry is a single Redis key under the namespace
   (two levels of sub-directories, like diskcache) and the record stores the
   relative `filename` and byte `size`.
 
+Use a dedicated, trusted directory per cache namespace. All processes
+sharing a cache must see the same directory. Stored file names must be
+relative to that directory and must not traverse symlinks. Repair can
+remove unreferenced files, so keep unrelated files out of this directory.
+
 Two bookkeeping keys complete the picture:
 
 * `{prefix}:meta` — a hash with `count`, `size`, `hits`, `misses` counters.

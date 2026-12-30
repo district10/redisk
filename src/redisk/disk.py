@@ -42,7 +42,7 @@ class Disk:
         :param int min_file_size: minimum size for file use
 
         """
-        self._directory = directory
+        self._directory = op.realpath(directory)
         self.min_file_size = min_file_size
 
     def put(self, key):
@@ -111,17 +111,17 @@ class Disk:
             if len(value) < min_file_size:
                 return 0, MODE_RAW, None, value
             else:
-                filename, full_path = self.filename(key, value)
+                filename, full_path = self._new_file(key, value)
                 self._write(full_path, io.BytesIO(value), 'xb')
                 return len(value), MODE_BINARY, filename, None
         elif type_value is str:
-            filename, full_path = self.filename(key, value)
+            filename, full_path = self._new_file(key, value)
             self._write(full_path, io.StringIO(value), 'x', 'UTF-8')
             size = op.getsize(full_path)
             return size, MODE_TEXT, filename, None
         elif read:
             reader = ft.partial(value.read, 2**22)
-            filename, full_path = self.filename(key, value)
+            filename, full_path = self._new_file(key, value)
             iterator = iter(reader, b'')
             size = self._write(full_path, iterator, 'xb')
             return size, MODE_BINARY, filename, None
@@ -131,7 +131,7 @@ class Disk:
             if len(result) < min_file_size:
                 return 0, MODE_MSGPACK, None, result
             else:
-                filename, full_path = self.filename(key, value)
+                filename, full_path = self._new_file(key, value)
                 self._write(full_path, io.BytesIO(result), 'xb')
                 return len(result), MODE_MSGPACK, filename, None
 
@@ -175,17 +175,17 @@ class Disk:
             return value
         elif mode == MODE_BINARY:
             if read:
-                return open(op.join(self._directory, filename), 'rb')
+                return open(self._path(filename), 'rb')
             else:
-                with open(op.join(self._directory, filename), 'rb') as reader:
+                with open(self._path(filename), 'rb') as reader:
                     return reader.read()
         elif mode == MODE_TEXT:
-            full_path = op.join(self._directory, filename)
+            full_path = self._path(filename)
             with open(full_path, 'r', encoding='UTF-8') as reader:
                 return reader.read()
         elif mode == MODE_MSGPACK:
             if value is None:
-                with open(op.join(self._directory, filename), 'rb') as reader:
+                with open(self._path(filename), 'rb') as reader:
                     return _loads(reader.read())
             else:
                 return _loads(value)
@@ -209,8 +209,31 @@ class Disk:
         sub_dir = op.join(hex_name[:2], hex_name[2:4])
         name = hex_name[4:] + '.val'
         filename = op.join(sub_dir, name)
-        full_path = op.join(self._directory, filename)
-        return filename, full_path
+        return filename, op.join(self._directory, filename)
+
+    def _path(self, filename):
+        """Resolve a canonical relative name without following nested links."""
+        if (
+            not isinstance(filename, str)
+            or not filename
+            or '\0' in filename
+            or op.isabs(filename)
+            or op.splitdrive(filename)[0]
+        ):
+            raise OSError('invalid cache filename: %r' % (filename,))
+        path = op.join(self._directory, filename)
+        # The root itself was resolved at construction. Any further change
+        # would traverse a link or a "." / ".." path component.
+        if op.realpath(path) != path:
+            raise OSError('unsafe cache filename: %r' % filename)
+        return path
+
+    def _new_file(self, key, value):
+        filename, full_path = self.filename(key, value)
+        path = self._path(filename)
+        if path != op.abspath(full_path):
+            raise OSError('inconsistent cache filename: %r' % filename)
+        return filename, path
 
     def remove(self, file_path):
         """Remove a file given by `file_path`.
@@ -221,7 +244,10 @@ class Disk:
         :param str file_path: relative path to file
 
         """
-        full_path = op.join(self._directory, file_path)
+        try:
+            full_path = self._path(file_path)
+        except OSError:
+            return
 
         # Suppress OSError that may occur if two caches attempt to delete the
         # same file or directory at the same time.
