@@ -182,6 +182,10 @@ class Cache:
             offload_folder = tempfile.mkdtemp(prefix='redisk-')
         directory = op.expandvars(op.expanduser(str(offload_folder)))
         self._directory = op.realpath(directory)
+        # Repair walks this entire directory and removes orphaned files.
+        # An empty setting must never select the current working directory.
+        if not directory or op.dirname(self._directory) == self._directory:
+            raise ValueError('offload_folder must be a non-empty, non-root directory')
         os.makedirs(self._directory, mode=0o755, exist_ok=True)
         disk_settings = {
             key[5:]: value

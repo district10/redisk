@@ -69,3 +69,30 @@ def test_settings_checked_before_creating_directories(redis_client, tmp_path):
     with pytest.raises(ValueError, match='unknown settings'):
         Cache(redis_client, folder, unknown=True)
     assert not folder.exists()
+
+
+@pytest.mark.parametrize('folder', ['', '$REDISK_EMPTY_PATH'])
+def test_empty_directory_cannot_silently_select_the_current_working_tree(
+    redis_client, tmp_path, monkeypatch, folder
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('REDISK_EMPTY_PATH', '')
+    with pytest.raises(ValueError, match='offload_folder'):
+        Cache(redis_client, folder)
+
+
+def test_filesystem_root_is_not_an_offload_directory(redis_client, tmp_path):
+    with pytest.raises(ValueError, match='offload_folder'):
+        Cache(redis_client, tmp_path.anchor)
+
+
+def test_default_directory_is_isolated(redis_client, tmp_path, monkeypatch):
+    monkeypatch.setattr('tempfile.tempdir', str(tmp_path))
+    with Cache(redis_client) as cache:
+        assert cache.directory == cache.offload_folder
+        assert cache.directory.startswith(str(tmp_path / 'redisk-'))
+
+
+def test_duplicate_disk_is_rejected(redis_client, tmp_path):
+    with pytest.raises(ValueError, match='disk specified twice'):
+        Cache(redis_client, tmp_path, 'test', JSONDisk, disk=JSONDisk)
